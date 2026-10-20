@@ -50,6 +50,9 @@ const std::vector<config::ConfigProperty>& QueryConfig::registeredProperties() {
 
     // Operator.
     VELOX_REGISTER_QUERY_CONFIG(kOperatorTrackCpuUsage);
+    VELOX_REGISTER_QUERY_CONFIG(kHashJoinAdaptiveValueIdsEnabled);
+    VELOX_REGISTER_QUERY_CONFIG(kHashJoinAdaptiveValueIdsMinRows);
+    VELOX_REGISTER_QUERY_CONFIG(kHashJoinAdaptiveValueIdsMinDistinctPct);
 
     // Cast.
     VELOX_REGISTER_QUERY_CONFIG(kLegacyCast);
@@ -292,6 +295,9 @@ QueryConfig::QueryConfig(
 }
 
 void QueryConfig::validateConfig() {
+  VELOX_USER_CHECK_GE(hashJoinAdaptiveValueIdsMinRows(), 1);
+  VELOX_USER_CHECK_GE(hashJoinAdaptiveValueIdsMinDistinctPct(), 1);
+  VELOX_USER_CHECK_LE(hashJoinAdaptiveValueIdsMinDistinctPct(), 100);
   // Validate if timezone name can be recognized.
   if (auto tz = config_->get<std::string>(QueryConfig::kSessionTimezone)) {
     VELOX_USER_CHECK(
