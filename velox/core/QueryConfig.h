@@ -87,6 +87,14 @@ class QueryConfig {
   /// Returns all registered query config properties.
   static const std::vector<config::ConfigProperty>& registeredProperties();
 
+  VELOX_QUERY_CONFIG(
+      kHashBuildBatchStoreEnabled,
+      hashBuildBatchStoreEnabled,
+      "hash_build_batch_store_enabled",
+      bool,
+      true,
+      "Store dense append-only hash build input one column at a time.")
+
   /// Maximum memory that a query can use on a single host.
   VELOX_QUERY_CONFIG_PROPERTY(
       kQueryMaxMemoryPerNode,
@@ -1663,6 +1671,11 @@ class QueryConfig {
       std::unordered_map<std::string, std::string>&& values);
 
   std::unordered_map<std::string, std::string> rawConfigsCopy() const;
+
+
+
+
+
 
  private:
   void validateConfig();
