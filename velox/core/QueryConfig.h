@@ -111,6 +111,14 @@ class QueryConfig {
       80,
       "Minimum distinct/build-row percentage for abandonment, between 1 and 100.")
 
+  VELOX_QUERY_CONFIG(
+      kHashBuildBatchStoreEnabled,
+      hashBuildBatchStoreEnabled,
+      "hash_build_batch_store_enabled",
+      bool,
+      false,
+      "Store dense append-only hash build input one column at a time.")
+
   /// Maximum memory that a query can use on a single host.
   VELOX_QUERY_CONFIG_PROPERTY(
       kQueryMaxMemoryPerNode,
@@ -1687,6 +1695,11 @@ class QueryConfig {
       std::unordered_map<std::string, std::string>&& values);
 
   std::unordered_map<std::string, std::string> rawConfigsCopy() const;
+
+
+
+
+
 
  private:
   void validateConfig();
