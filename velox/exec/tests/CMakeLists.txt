@@ -142,6 +142,7 @@ set(
   SortBufferTest.cpp
   VectorHasherTest.cpp
   RowContainerBatchStoreTest.cpp
+  RowContainerFixedExtractionTest.cpp
   # group7 (~449s): IndexLookupJoinTestExtra 188
   # + MergeJoin 111 + ScaleWriter 96 + Exchange 54
   IndexLookupJoinTestExtra.cpp
