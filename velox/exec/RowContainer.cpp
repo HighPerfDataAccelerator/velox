@@ -18,7 +18,7 @@
 #include "velox/exec/ArmRowExtraction.h"
 
 #if defined(__aarch64__) && defined(__ARM_NEON)
-#include <arm_neon.h>
+#include <xsimd/xsimd.hpp>
 #endif
 
 #include <array>
@@ -975,17 +975,19 @@ inline void copyStringPayload(char* dest, const char* src, size_t size) {
   auto* out = reinterpret_cast<uint8_t*>(dest);
   const auto* in = reinterpret_cast<const uint8_t*>(src);
   if (size >= 16 && size <= 32) {
-    const auto first = vld1q_u8(in);
-    const auto last = vld1q_u8(in + size - 16);
-    vst1q_u8(out, first);
-    vst1q_u8(out + size - 16, last);
+    using Bytes = xsimd::batch<uint8_t, xsimd::neon>;
+    const auto first = Bytes::load_unaligned(in);
+    const auto last = Bytes::load_unaligned(in + size - Bytes::size);
+    first.store_unaligned(out);
+    last.store_unaligned(out + size - Bytes::size);
     return;
   }
   if (size >= 8 && size < 16) {
-    const auto first = vld1_u8(in);
-    const auto last = vld1_u8(in + size - 8);
-    vst1_u8(out, first);
-    vst1_u8(out + size - 8, last);
+    uint64_t first, last;
+    std::memcpy(&first, in, sizeof(first));
+    std::memcpy(&last, in + size - sizeof(last), sizeof(last));
+    std::memcpy(out, &first, sizeof(first));
+    std::memcpy(out + size - sizeof(last), &last, sizeof(last));
     return;
   }
 #endif

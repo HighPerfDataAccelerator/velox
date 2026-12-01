@@ -16,9 +16,9 @@
 #pragma once
 
 #if defined(__linux__) && defined(__aarch64__)
-#include <arm_neon.h>
 #include <asm/hwcap.h>
 #include <sys/auxv.h>
+#include <xsimd/xsimd.hpp>
 #endif
 
 #include "velox/exec/SimpleAggregateAdapter.h"
@@ -378,37 +378,31 @@ class DecimalSumAggregateAdapter
     if (!accumulator.hasSum || (high != 0 && high != UINT64_MAX)) {
       return false;
     }
-    int64x2_t low01, low23;
-    uint64x2_t outOfRange = vdupq_n_u64(0);
+    using Batch = xsimd::batch<int64_t, xsimd::neon64>;
+    using Bytes = xsimd::batch<uint8_t, xsimd::neon64>;
+    Batch low01, low23;
+    Batch outOfRange(int64_t{0});
     if constexpr (sizeof(TInputType) == sizeof(int128_t)) {
-      // Load through bytes so the representation never aliases an int64_t
-      // array.
-      auto a = vreinterpretq_s64_u8(
-          vld1q_u8(reinterpret_cast<const uint8_t*>(values)));
-      auto b = vreinterpretq_s64_u8(
-          vld1q_u8(reinterpret_cast<const uint8_t*>(values + 1)));
-      auto c = vreinterpretq_s64_u8(
-          vld1q_u8(reinterpret_cast<const uint8_t*>(values + 2)));
-      auto d = vreinterpretq_s64_u8(
-          vld1q_u8(reinterpret_cast<const uint8_t*>(values + 3)));
-      low01 = vuzp1q_s64(a, b);
-      low23 = vuzp1q_s64(c, d);
-      auto high01 = vuzp2q_s64(a, b), high23 = vuzp2q_s64(c, d);
-      outOfRange = vorrq_u64(
-          vreinterpretq_u64_s64(veorq_s64(high01, vshrq_n_s64(low01, 63))),
-          vreinterpretq_u64_s64(veorq_s64(high23, vshrq_n_s64(low23, 63))));
+      auto load = [](const TInputType* p) {
+        return xsimd::bitwise_cast<int64_t>(
+            Bytes::load_unaligned(reinterpret_cast<const uint8_t*>(p)));
+      };
+      const auto a = load(values), b = load(values + 1);
+      const auto c = load(values + 2), d = load(values + 3);
+      low01 = xsimd::zip_lo(a, b);
+      low23 = xsimd::zip_lo(c, d);
+      outOfRange = (xsimd::zip_hi(a, b) ^ (low01 >> 63)) |
+          (xsimd::zip_hi(c, d) ^ (low23 >> 63));
     } else {
-      low01 = vld1q_s64(values);
-      low23 = vld1q_s64(values + 2);
+      low01 = Batch::load_unaligned(values);
+      low23 = Batch::load_unaligned(values + 2);
     }
-    auto excess01 = veorq_s64(vshrq_n_s64(low01, 60), vshrq_n_s64(low01, 63));
-    auto excess23 = veorq_s64(vshrq_n_s64(low23, 60), vshrq_n_s64(low23, 63));
-    outOfRange = vorrq_u64(
-        outOfRange, vreinterpretq_u64_s64(vorrq_s64(excess01, excess23)));
-    if (vmaxvq_u32(vreinterpretq_u32_u64(outOfRange))) {
+    outOfRange |=
+        ((low01 >> 60) ^ (low01 >> 63)) | ((low23 >> 60) ^ (low23 >> 63));
+    if (xsimd::any(outOfRange != Batch(int64_t{0}))) {
       return false;
     }
-    accumulator.sum += vaddvq_s64(vaddq_s64(low01, low23));
+    accumulator.sum += xsimd::reduce_add(low01 + low23);
     accumulator.isEmpty = false;
     return true;
   }
@@ -425,13 +419,14 @@ class DecimalSumAggregateAdapter
         continue;
       }
       auto* group = groups[first];
-      const auto key = vdupq_n_u64(reinterpret_cast<uintptr_t>(group));
+      using Keys = xsimd::batch<uint64_t, xsimd::neon64>;
+      using Bytes = xsimd::batch<uint8_t, xsimd::neon64>;
+      const Keys key(reinterpret_cast<uintptr_t>(group));
       vector_size_t limit = first + 1;
       while (end - limit >= 2) {
-        const auto pair = vreinterpretq_u64_u8(
-            vld1q_u8(reinterpret_cast<const uint8_t*>(groups + limit)));
-        if (vminvq_u32(vreinterpretq_u32_u64(vceqq_u64(pair, key))) !=
-            UINT32_MAX) {
+        const auto pair = xsimd::bitwise_cast<uint64_t>(Bytes::load_unaligned(
+            reinterpret_cast<const uint8_t*>(groups + limit)));
+        if (!xsimd::all(pair == key)) {
           break;
         }
         limit += 2;

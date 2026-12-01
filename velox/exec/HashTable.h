@@ -578,9 +578,11 @@ class BaseHashTable {
 #endif
   static TagVector
   loadTags(uint8_t* tags, int64_t tagIndex) {
-    // Cannot use xsimd::batch::unaligned here because we need to skip TSAN.
+    // Keep the primitive load inside this function in ThreadSanitizer builds.
     auto src = tags + tagIndex;
-#if XSIMD_WITH_SSE2
+#if !defined(FOLLY_SANITIZE_THREAD)
+    return TagVector::load_unaligned(src);
+#elif XSIMD_WITH_SSE2
     return TagVector(_mm_loadu_si128(reinterpret_cast<__m128i const*>(src)));
 #elif XSIMD_WITH_NEON
     return TagVector(vld1q_u8(src));

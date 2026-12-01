@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include <bit>
+
 #include "velox/common/base/Portability.h"
 #include "velox/common/base/SimdUtil.h"
 #include "velox/dwio/common/DecoderUtil.h"
@@ -639,7 +641,7 @@ template <typename A>
 struct LoadIndices<int16_t, A> {
   static xsimd::batch<int32_t, A> apply(
       const int16_t* values,
-      const xsimd::generic&) {
+      const xsimd::common&) {
     constexpr int N = xsimd::batch<int32_t, A>::size;
     alignas(A::alignment()) int32_t tmp[N];
     for (int i = 0; i < N; ++i) {
@@ -661,7 +663,7 @@ struct LoadIndices<int16_t, A> {
   static xsimd::batch<int32_t, A> apply(
       const int16_t* values,
       const xsimd::neon&) {
-    return vmovl_s16(vld1_s16(values));
+    return xsimd::batch<int32_t, A>::load_unaligned(values);
   }
 #endif
 };
@@ -670,7 +672,7 @@ template <typename A>
 struct LoadIndices<int64_t, A> {
   static xsimd::batch<int32_t, A> apply(
       const int64_t* values,
-      const xsimd::generic&) {
+      const xsimd::common&) {
     return simd::gather<int32_t, int32_t, 8>(
         reinterpret_cast<const int32_t*>(values),
         simd::iota<int32_t>(A{}),
@@ -682,9 +684,15 @@ struct LoadIndices<int64_t, A> {
   static xsimd::batch<int32_t, A> apply(
       const int64_t* values,
       const xsimd::neon&) {
-    const auto* words = reinterpret_cast<const int64_t*>(values);
-    return vcombine_s32(
-        vmovn_s64(vld1q_s64(words)), vmovn_s64(vld1q_s64(words + 2)));
+    using Wide = xsimd::batch<int64_t, A>;
+    const auto lo = xsimd::bitwise_cast<int32_t>(Wide::load_unaligned(values));
+    const auto hi =
+        xsimd::bitwise_cast<int32_t>(Wide::load_unaligned(values + 2));
+    constexpr unsigned low = std::endian::native == std::endian::little ? 0 : 1;
+    return xsimd::shuffle(
+        lo,
+        hi,
+        xsimd::batch_constant<uint32_t, A, low, low + 2, low + 4, low + 6>{});
   }
 #endif
 };
@@ -700,7 +708,7 @@ template <typename A>
 struct LoadIndices<double, A> {
   static xsimd::batch<int32_t, A> apply(
       const double* values,
-      const xsimd::generic&) {
+      const xsimd::common&) {
     return simd::gather<int32_t, int32_t, 8>(
         reinterpret_cast<const int32_t*>(values),
         simd::iota<int32_t>(A{}),
@@ -712,9 +720,15 @@ struct LoadIndices<double, A> {
   static xsimd::batch<int32_t, A> apply(
       const double* values,
       const xsimd::neon&) {
-    const auto* words = reinterpret_cast<const int64_t*>(values);
-    return vcombine_s32(
-        vmovn_s64(vld1q_s64(words)), vmovn_s64(vld1q_s64(words + 2)));
+    using Wide = xsimd::batch<double, A>;
+    const auto lo = xsimd::bitwise_cast<int32_t>(Wide::load_unaligned(values));
+    const auto hi =
+        xsimd::bitwise_cast<int32_t>(Wide::load_unaligned(values + 2));
+    constexpr unsigned low = std::endian::native == std::endian::little ? 0 : 1;
+    return xsimd::shuffle(
+        lo,
+        hi,
+        xsimd::batch_constant<uint32_t, A, low, low + 2, low + 4, low + 6>{});
   }
 #endif
 };
@@ -818,7 +832,7 @@ inline xsimd::batch<int64_t> cvtU32toI64(
     xsimd::batch<int32_t, xsimd::sse2> values) {
   return _mm256_cvtepu32_epi64(values);
 }
-#elif (XSIMD_WITH_SVE && SVE_BITS == 256)
+#elif (XSIMD_WITH_SVE && XSIMD_SVE_BITS == 256)
 inline xsimd::batch<int64_t> cvtU32toI64(simd::Batch128<int32_t> values) {
   int64_t element_1 = static_cast<uint32_t>(values.data[0]);
   int64_t element_2 = static_cast<uint32_t>(values.data[1]);
@@ -826,7 +840,8 @@ inline xsimd::batch<int64_t> cvtU32toI64(simd::Batch128<int32_t> values) {
   int64_t element_4 = static_cast<uint32_t>(values.data[3]);
   return xsimd::batch<int64_t>(element_1, element_2, element_3, element_4);
 }
-#elif XSIMD_WITH_SSE2 || XSIMD_WITH_NEON || (XSIMD_WITH_SVE && SVE_BITS == 128)
+#elif XSIMD_WITH_SSE2 || XSIMD_WITH_NEON || \
+    (XSIMD_WITH_SVE && XSIMD_SVE_BITS == 128)
 inline xsimd::batch<int64_t> cvtU32toI64(simd::Batch64<int32_t> values) {
   int64_t lo = static_cast<uint32_t>(values.data[0]);
   int64_t hi = static_cast<uint32_t>(values.data[1]);
