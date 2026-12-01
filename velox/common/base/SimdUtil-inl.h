@@ -15,6 +15,7 @@
  */
 
 #include <gflags/gflags.h>
+#include <bit>
 #include <numeric>
 #include "velox/common/base/ArmSveNeonGather.h"
 
@@ -39,18 +40,6 @@ DECLARE_bool(velox_arm_sve_gather_enabled);
 namespace facebook::velox::simd {
 
 namespace detail {
-
-template <typename T, typename A>
-int genericToBitMask(xsimd::batch_bool<T, A> mask) {
-  static_assert(mask.size <= 32);
-  alignas(A::alignment()) bool tmp[mask.size];
-  mask.store_aligned(tmp);
-  int ans = 0;
-  for (int i = 0; i < mask.size; ++i) {
-    ans |= tmp[i] << i;
-  }
-  return ans;
-}
 
 #if XSIMD_WITH_SVE
 // xsimd uses fixed-size SVE batches. Use the batch's lane count throughout,
@@ -113,177 +102,31 @@ struct FromBitMask {
 extern const FromBitMask<int32_t, xsimd::default_arch> fromBitMask32;
 extern const FromBitMask<int64_t, xsimd::default_arch> fromBitMask64;
 
-template <typename T, typename A>
-struct BitMask<T, A, 1> {
+template <typename T, typename A, size_t Width>
+struct BitMask {
   static constexpr int kAllSet = bits::lowMask(xsimd::batch_bool<T, A>::size);
 
+  static int toBitMask(xsimd::batch_bool<T, A> mask, const A&) {
+    static_assert(mask.size <= 32);
 #if XSIMD_WITH_SVE
-  static int toBitMask(xsimd::batch_bool<T, A> mask, const xsimd::sve&) {
-    return sveToBitMask(mask);
-  }
+    if constexpr (std::is_base_of_v<xsimd::sve, A>) {
+      return sveToBitMask(mask);
+    }
 #endif
-
-#if XSIMD_WITH_AVX2
-  static int toBitMask(xsimd::batch_bool<T, A> mask, const xsimd::avx2&) {
-    return _mm256_movemask_epi8(mask);
-  }
-#endif
-
-#if XSIMD_WITH_SSE2
-  static int toBitMask(xsimd::batch_bool<T, A> mask, const xsimd::sse2&) {
-    return _mm_movemask_epi8(mask);
-  }
-#endif
-
-#if XSIMD_WITH_NEON
-  static int toBitMask(xsimd::batch_bool<T, A> mask, const xsimd::neon&) {
-    static constexpr uint8x16_t vmask_const = {
-        0x01,
-        0x02,
-        0x04,
-        0x08,
-        0x10,
-        0x20,
-        0x40,
-        0x80, // lower half
-        0x01,
-        0x02,
-        0x04,
-        0x08,
-        0x10,
-        0x20,
-        0x40,
-        0x80}; // upper half
-    uint8x16_t vmask = vandq_u8(mask.data, vmask_const);
-    return (vaddv_u8(vget_high_u8(vmask)) << 8) | vaddv_u8(vget_low_u8(vmask));
-  }
-#endif
-
-  static int toBitMask(xsimd::batch_bool<T, A> mask, const xsimd::generic&) {
-    return genericToBitMask(mask);
-  }
-};
-
-template <typename T, typename A>
-struct BitMask<T, A, 2> {
-  static constexpr int kAllSet = bits::lowMask(xsimd::batch_bool<T, A>::size);
-
-#if XSIMD_WITH_SVE
-  static int toBitMask(xsimd::batch_bool<T, A> mask, const xsimd::sve&) {
-    return sveToBitMask(mask);
-  }
-#endif
-
-#if XSIMD_WITH_AVX2
-  static int toBitMask(xsimd::batch_bool<T, A> mask, const xsimd::avx2&) {
-    // There is no intrinsic for extracting high bits of a 16x16
-    // vector.  Hence take every second bit of the high bits of a 32x1
-    // vector.
-    //
-    // NOTE: TVL might have a more efficient implementation for this.
-    return bits::extractBits<uint32_t>(_mm256_movemask_epi8(mask), 0xAAAAAAAA);
-  }
-#endif
-
-#if XSIMD_WITH_SSE2
-  static int toBitMask(xsimd::batch_bool<T, A> mask, const xsimd::sse2&) {
-    return bits::extractBits<uint32_t>(_mm_movemask_epi8(mask), 0xAAAA);
-  }
-#endif
-
-#if XSIMD_WITH_NEON
-  static int toBitMask(xsimd::batch_bool<T, A> mask, const xsimd::neon&) {
-    static constexpr uint16x8_t vmask_const = {
-        0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80};
-    uint16x8_t vmask = vandq_u16(mask.data, vmask_const);
-    return vaddvq_u16(vmask);
-  }
-#endif
-
-  static int toBitMask(xsimd::batch_bool<T, A> mask, const xsimd::generic&) {
-    return genericToBitMask(mask);
-  }
-};
-
-template <typename T, typename A>
-struct BitMask<T, A, 4> {
-  static constexpr int kAllSet = bits::lowMask(xsimd::batch_bool<T, A>::size);
-
-#if XSIMD_WITH_SVE
-  static int toBitMask(xsimd::batch_bool<T, A> mask, const xsimd::sve&) {
-    return sveToBitMask(mask);
-  }
-#endif
-
-#if XSIMD_WITH_AVX
-  static int toBitMask(xsimd::batch_bool<T, A> mask, const xsimd::avx&) {
-    return _mm256_movemask_ps(reinterpret_cast<__m256>(mask.data));
-  }
-#endif
-
-#if XSIMD_WITH_SSE2
-  static int toBitMask(xsimd::batch_bool<T, A> mask, const xsimd::sse2&) {
-    return _mm_movemask_ps(reinterpret_cast<__m128>(mask.data));
-  }
-#endif
-
-#if XSIMD_WITH_NEON
-  static int toBitMask(xsimd::batch_bool<T, A> mask, const xsimd::neon&) {
-    static constexpr uint32x4_t vmask_const = {0x1, 0x2, 0x4, 0x8};
-    uint32x4_t vmask = vandq_u32(mask.data, vmask_const);
-    return vaddvq_u32(vmask);
-  }
-#endif
-
-  static int toBitMask(xsimd::batch_bool<T, A> mask, const xsimd::generic&) {
-    return genericToBitMask(mask);
+    return static_cast<int>(mask.mask());
   }
 
-  static xsimd::batch_bool<T, A> fromBitMask(
-      int mask,
-      const xsimd::default_arch&) {
-    return fromBitMask32[mask];
-  }
-};
-
-template <typename T, typename A>
-struct BitMask<T, A, 8> {
-  static constexpr int kAllSet = bits::lowMask(xsimd::batch_bool<T, A>::size);
-
-#if XSIMD_WITH_SVE
-  static int toBitMask(xsimd::batch_bool<T, A> mask, const xsimd::sve&) {
-    return sveToBitMask(mask);
-  }
-#endif
-
-#if XSIMD_WITH_AVX
-  static int toBitMask(xsimd::batch_bool<T, A> mask, const xsimd::avx&) {
-    return _mm256_movemask_pd(reinterpret_cast<__m256d>(mask.data));
-  }
-#endif
-
-#if XSIMD_WITH_SSE2
-  static int toBitMask(xsimd::batch_bool<T, A> mask, const xsimd::sse2&) {
-    return _mm_movemask_pd(reinterpret_cast<__m128d>(mask.data));
-  }
-#endif
-
-#if XSIMD_WITH_NEON
-  static int toBitMask(xsimd::batch_bool<T, A> mask, const xsimd::neon&) {
-    static constexpr uint64x2_t vmask_const = {0x1, 0x2};
-    const uint64x2_t vmask = vandq_u64(mask.data, vmask_const);
-    return vaddvq_u64(vmask);
-  }
-#endif
-
-  static int toBitMask(xsimd::batch_bool<T, A> mask, const xsimd::generic&) {
-    return genericToBitMask(mask);
-  }
-
-  static xsimd::batch_bool<T, A> fromBitMask(
-      int mask,
-      const xsimd::default_arch&) {
-    return fromBitMask64[mask];
+  static xsimd::batch_bool<T, A> fromBitMask(int mask, const A&) {
+    static_assert(Width == 4 || Width == 8);
+    if constexpr (
+        std::is_same_v<A, xsimd::default_arch> && std::is_same_v<T, int32_t>) {
+      return fromBitMask32[mask];
+    } else if constexpr (
+        std::is_same_v<A, xsimd::default_arch> && std::is_same_v<T, int64_t>) {
+      return fromBitMask64[mask];
+    } else {
+      return xsimd::batch_bool<T, A>::from_mask(mask);
+    }
   }
 };
 
@@ -391,7 +234,9 @@ extern const LeadingMask<int32_t, xsimd::default_arch> leadingMask32;
 extern const LeadingMask<int64_t, xsimd::default_arch> leadingMask64;
 
 template <typename T, typename A>
-xsimd::batch_bool<T, xsimd::default_arch> leadingMask(int i, const A&);
+xsimd::batch_bool<T, A> leadingMask(int i, const A&) {
+  return xsimd::batch_bool<T, A>::from_mask(bits::lowMask(i));
+}
 
 template <>
 inline xsimd::batch_bool<int32_t, xsimd::default_arch> leadingMask(
@@ -404,21 +249,7 @@ template <>
 inline xsimd::batch_bool<float, xsimd::default_arch> leadingMask(
     int i,
     const xsimd::default_arch&) {
-  /*
-  With GCC builds, compiler throws an error "invalid cast" on reintepreting to
-  the same data type, in SVE 256's case, svbool_t
-  __attribute__((arm_sve_vector_bits(256))).
-  So this is a workaround for now. Can be updated once the bug in GCC is
-  resolved in future GCC versions.
-  */
-
-#if XSIMD_WITH_SVE && defined(__GNUC__) && !defined(__clang__)
-  return xsimd::batch_bool<float, xsimd::default_arch>(leadingMask32[i].data);
-#else
-  return reinterpret_cast<
-      xsimd::batch_bool<float, xsimd::default_arch>::register_type>(
-      leadingMask32[i].data);
-#endif
+  return xsimd::batch_bool_cast<float>(leadingMask32[i]);
 }
 
 template <>
@@ -432,21 +263,7 @@ template <>
 inline xsimd::batch_bool<double, xsimd::default_arch> leadingMask(
     int i,
     const xsimd::default_arch&) {
-  /*
-  With GCC builds, compiler throws an error "invalid cast" on reintepreting to
-  the same data type, in SVE 256's case, svbool_t
-  __attribute__((arm_sve_vector_bits(256))).
-  So this is a workaround for now. Can be updated once the bug in GCC is
-  resolved in future GCC versions.
-  */
-
-#if XSIMD_WITH_SVE && defined(__GNUC__) && !defined(__clang__)
-  return xsimd::batch_bool<double, xsimd::default_arch>(leadingMask64[i].data);
-#else
-  return reinterpret_cast<
-      xsimd::batch_bool<double, xsimd::default_arch>::register_type>(
-      leadingMask64[i].data);
-#endif
+  return xsimd::batch_bool_cast<double>(leadingMask64[i]);
 }
 
 } // namespace detail
@@ -624,7 +441,7 @@ xsimd::batch<T, A> sveMaskGather(
     const T* base,
     IndexVector indices) {
   if constexpr (sizeof(T) == 4) {
-    const auto source = xsimd::bitwise_cast<xsimd::batch<uint32_t, A>>(src);
+    const auto source = xsimd::bitwise_cast<uint32_t>(src);
     svuint32_t loaded;
     if constexpr (kScale == 4) {
       loaded = svld1_gather_s32index_u32(
@@ -637,16 +454,16 @@ xsimd::batch<T, A> sveMaskGather(
     }
     const xsimd::batch<uint32_t, A> result(
         svsel_u32(mask.data, loaded, source.data));
-    return xsimd::bitwise_cast<xsimd::batch<T, A>>(result);
+    return xsimd::bitwise_cast<T>(result);
   } else {
-    const auto source = xsimd::bitwise_cast<xsimd::batch<uint64_t, A>>(src);
+    const auto source = xsimd::bitwise_cast<uint64_t>(src);
     const auto loaded = svld1_gather_s64offset_u64(
         mask.data,
         reinterpret_cast<const uint64_t*>(base),
         svmul_n_s64_x(mask.data, indices, kScale));
     const xsimd::batch<uint64_t, A> result(
         svsel_u64(mask.data, loaded, source.data));
-    return xsimd::bitwise_cast<xsimd::batch<T, A>>(result);
+    return xsimd::bitwise_cast<T>(result);
   }
 }
 
@@ -733,7 +550,7 @@ struct Gather<T, int32_t, A, 4> {
   }
 #endif
 
-  static VIndexType loadIndices(const int32_t* indices, const xsimd::generic&) {
+  static VIndexType loadIndices(const int32_t* indices, const xsimd::common&) {
     return xsimd::load_unaligned<A>(indices);
   }
 
@@ -745,7 +562,7 @@ struct Gather<T, int32_t, A, 4> {
 
   template <int kScale>
   static xsimd::batch<T, A>
-  apply(const T* base, const int32_t* indices, const xsimd::generic&) {
+  apply(const T* base, const int32_t* indices, const xsimd::common&) {
     return genericGather<T, A, kScale>(base, indices);
   }
 
@@ -761,7 +578,7 @@ struct Gather<T, int32_t, A, 4> {
 
   template <int kScale>
   static xsimd::batch<T, A>
-  apply(const T* base, VIndexType vindex, const xsimd::generic&) {
+  apply(const T* base, VIndexType vindex, const xsimd::common&) {
     alignas(A::alignment()) int32_t indices[vindex.size];
     vindex.store_aligned(indices);
     return genericGather<T, A, kScale>(base, indices);
@@ -800,7 +617,7 @@ struct Gather<T, int32_t, A, 4> {
       xsimd::batch_bool<T, A> mask,
       const T* base,
       const int32_t* indices,
-      const xsimd::generic&) {
+      const xsimd::common&) {
     return genericMaskGather<T, A, kScale>(src, mask, base, indices);
   }
 
@@ -828,7 +645,7 @@ struct Gather<T, int32_t, A, 4> {
       xsimd::batch_bool<T, A> mask,
       const T* base,
       VIndexType vindex,
-      const xsimd::generic&) {
+      const xsimd::common&) {
     alignas(A::alignment()) int32_t indices[vindex.size];
     vindex.store_aligned(indices);
     return genericMaskGather<T, A, kScale>(src, mask, base, indices);
@@ -919,7 +736,7 @@ struct Gather<T, int32_t, A, 8> {
     return Batch64<int32_t>::load_unaligned(indices);
   }
 
-#if (XSIMD_WITH_SVE && SVE_BITS == 128)
+#if (XSIMD_WITH_SVE && XSIMD_SVE_BITS == 128)
 
   static Batch64<int32_t> loadIndices(
       const int32_t* indices,
@@ -927,7 +744,7 @@ struct Gather<T, int32_t, A, 8> {
     return Batch64<int32_t>::load_unaligned(indices);
   }
 #endif
-#if (XSIMD_WITH_SVE && SVE_BITS == 256)
+#if (XSIMD_WITH_SVE && XSIMD_SVE_BITS == 256)
   static Batch128<int32_t> loadIndices(
       const int32_t* indices,
       const xsimd::sve&) {
@@ -951,11 +768,11 @@ struct Gather<T, int32_t, A, 8> {
 
   template <int kScale>
   static xsimd::batch<T, A>
-  apply(const T* base, const int32_t* indices, const xsimd::generic&) {
+  apply(const T* base, const int32_t* indices, const xsimd::common&) {
     return genericGather<T, A, kScale>(base, indices);
   }
 
-#if (XSIMD_WITH_SVE && SVE_BITS == 256)
+#if (XSIMD_WITH_SVE && XSIMD_SVE_BITS == 256)
   template <int kScale>
   static xsimd::batch<T, A>
   apply(const T* base, Batch128<int32_t> vindex, const xsimd::sve& arch) {
@@ -963,7 +780,7 @@ struct Gather<T, int32_t, A, 8> {
   }
 #endif
 
-#if (XSIMD_WITH_SVE && SVE_BITS == 128)
+#if (XSIMD_WITH_SVE && XSIMD_SVE_BITS == 128)
   template <int kScale>
   static xsimd::batch<T, A>
   apply(const T* base, Batch64<int32_t> vindex, const xsimd::sve& arch) {
@@ -989,7 +806,7 @@ struct Gather<T, int32_t, A, 8> {
       xsimd::batch_bool<T, A> mask,
       const T* base,
       const int32_t* indices,
-      const xsimd::generic&) {
+      const xsimd::common&) {
     return genericMaskGather<T, A, kScale>(src, mask, base, indices);
   }
 
@@ -1010,7 +827,7 @@ struct Gather<T, int32_t, A, 8> {
   }
 #endif
 
-#if (XSIMD_WITH_SVE && SVE_BITS == 128)
+#if (XSIMD_WITH_SVE && XSIMD_SVE_BITS == 128)
   template <int kScale>
   static xsimd::batch<T, A> maskApply(
       xsimd::batch<T, A> src,
@@ -1025,7 +842,7 @@ struct Gather<T, int32_t, A, 8> {
   }
 #endif
 
-#if (XSIMD_WITH_SVE && SVE_BITS == 256)
+#if (XSIMD_WITH_SVE && XSIMD_SVE_BITS == 256)
   template <int kScale>
   static xsimd::batch<T, A> maskApply(
       xsimd::batch<T, A> src,
@@ -1102,7 +919,7 @@ struct Gather<T, int64_t, A, 8> {
 
   template <int kScale>
   static xsimd::batch<T, A>
-  apply(const T* base, VIndexType indices, const xsimd::generic&) {
+  apply(const T* base, VIndexType indices, const xsimd::common&) {
     alignas(A::alignment()) int64_t indexArray[VIndexType::size];
     indices.store_aligned(indexArray);
     return genericGather<T, A, kScale>(base, indexArray);
@@ -1114,7 +931,7 @@ struct Gather<T, int64_t, A, 8> {
       xsimd::batch_bool<T, A> mask,
       const T* base,
       const int64_t* indices,
-      const xsimd::generic&) {
+      const xsimd::common&) {
     return genericMaskGather<T, A, kScale>(src, mask, base, indices);
   }
 
@@ -1166,7 +983,7 @@ struct Gather<T, int64_t, A, 8> {
   }
 #endif
 
-  static VIndexType loadIndices(const int64_t* indices, const xsimd::generic&) {
+  static VIndexType loadIndices(const int64_t* indices, const xsimd::common&) {
     return xsimd::load_unaligned<A>(indices);
   }
 
@@ -1190,7 +1007,7 @@ struct Gather<T, int64_t, A, 8> {
 
   template <int kScale>
   static xsimd::batch<T, A>
-  apply(const T* base, const int64_t* indices, const xsimd::generic&) {
+  apply(const T* base, const int64_t* indices, const xsimd::common&) {
     return genericGather<T, A, kScale>(base, indices);
   }
 
@@ -1245,7 +1062,7 @@ struct Gather<T, int64_t, A, 8> {
       xsimd::batch_bool<T, A> mask,
       const T* base,
       VIndexType vindex,
-      const xsimd::generic&) {
+      const xsimd::common&) {
     alignas(A::alignment()) int64_t indices[vindex.size];
     vindex.store_aligned(indices);
     return genericMaskGather<T, A, kScale>(src, mask, base, indices);
@@ -1258,7 +1075,7 @@ template <typename A>
 xsimd::batch<int16_t, A> pack32(
     xsimd::batch<int32_t, A> x,
     xsimd::batch<int32_t, A> y,
-    const xsimd::generic&);
+    const xsimd::common&);
 
 #if XSIMD_WITH_SSE4_1
 template <typename A>
@@ -1276,7 +1093,22 @@ xsimd::batch<int16_t, A> pack32(
     xsimd::batch<int32_t, A> x,
     xsimd::batch<int32_t, A> y,
     const xsimd::neon&) {
-  return vcombine_s16(vmovn_s32(x), vmovn_s32(y));
+  constexpr unsigned lo = std::endian::native == std::endian::little ? 0 : 1;
+  using Lanes = xsimd::batch_constant<
+      uint16_t,
+      A,
+      lo,
+      lo + 2,
+      lo + 4,
+      lo + 6,
+      lo + 8,
+      lo + 10,
+      lo + 12,
+      lo + 14>;
+  return xsimd::shuffle(
+      xsimd::bitwise_cast<int16_t>(x),
+      xsimd::bitwise_cast<int16_t>(y),
+      Lanes{});
 }
 #endif
 
@@ -1295,7 +1127,7 @@ template <typename A>
 xsimd::batch<int16_t, A> pack32(
     xsimd::batch<int32_t, A> x,
     xsimd::batch<int32_t, A> y,
-    const xsimd::generic&) {
+    const xsimd::common&) {
   constexpr std::size_t size = xsimd::batch<int32_t, A>::size;
   alignas(A) int32_t xArr[size];
   alignas(A) int32_t yArr[size];
@@ -1374,26 +1206,14 @@ struct Permute<T, A, 4> {
   static xsimd::batch<T, A> apply(
       xsimd::batch<T, A> data,
       xsimd::batch<int32_t, A> idx,
-      const xsimd::generic&) {
-    return genericPermute(data, idx);
+      const xsimd::common&) {
+    return xsimd::swizzle(data, xsimd::bitwise_cast<uint32_t>(idx));
   }
 
-  static HalfBatch<T, A> apply(
-      HalfBatch<T, A> data,
-      HalfBatch<int32_t, A> idx,
-      const xsimd::generic&) {
+  static HalfBatch<T, A>
+  apply(HalfBatch<T, A> data, HalfBatch<int32_t, A> idx, const xsimd::common&) {
     return genericPermute(data, idx);
   }
-
-#if XSIMD_WITH_AVX2
-  static xsimd::batch<T, A> apply(
-      xsimd::batch<T, A> data,
-      xsimd::batch<int32_t, A> idx,
-      const xsimd::avx2&) {
-    return reinterpret_cast<typename xsimd::batch<T, A>::register_type>(
-        _mm256_permutevar8x32_epi32(reinterpret_cast<__m256i>(data.data), idx));
-  }
-#endif
 
 #if XSIMD_WITH_AVX
   static HalfBatch<T, A>
@@ -1403,21 +1223,6 @@ struct Permute<T, A, 4> {
   }
 #endif
 
-#if XSIMD_WITH_NEON64
-  // TBL counterpart of _mm256_permutevar8x32_epi32: lane i takes data[idx[i]].
-  static xsimd::batch<T, A> apply(
-      xsimd::batch<T, A> data,
-      xsimd::batch<int32_t, A> idx,
-      const xsimd::neon&) {
-    const uint8x16_t bytes = vreinterpretq_u8_u32(vmlaq_n_u32(
-        vdupq_n_u32(0x03020100),
-        vreinterpretq_u32_s32(idx.data),
-        0x04040404));
-    using U = xsimd::batch<uint8_t, A>;
-    return xsimd::bitwise_cast<xsimd::batch<T, A>>(
-        U(vqtbl1q_u8(xsimd::bitwise_cast<U>(data).data, bytes)));
-  }
-#endif
 };
 
 } // namespace detail
@@ -1457,7 +1262,7 @@ uint8_t gather8BitsImpl(
     const void* bits,
     xsimd::batch<int32_t, A> vindex,
     int32_t numIndices,
-    const xsimd::generic&) {
+    const xsimd::common&) {
   alignas(A::alignment()) int32_t indices[vindex.size];
   vindex.store_aligned(indices);
   auto base = reinterpret_cast<const char*>(bits);
@@ -1525,11 +1330,11 @@ struct MaskLoad<T, A, 4> {
   apply(const T* addr, xsimd::batch_bool<T, A> mask, const xsimd::sve&) {
     const xsimd::batch<uint32_t, A> values(
         svld1_u32(mask.data, reinterpret_cast<const uint32_t*>(addr)));
-    return xsimd::bitwise_cast<xsimd::batch<T, A>>(values);
+    return xsimd::bitwise_cast<T>(values);
   }
 #endif
   static xsimd::batch<T, A>
-  apply(const T* addr, xsimd::batch_bool<T, A> mask, const xsimd::generic&) {
+  apply(const T* addr, xsimd::batch_bool<T, A> mask, const xsimd::common&) {
     return genericMaskLoad(addr, mask);
   }
 
@@ -1548,11 +1353,11 @@ struct MaskLoad<T, A, 8> {
   apply(const T* addr, xsimd::batch_bool<T, A> mask, const xsimd::sve&) {
     const xsimd::batch<uint64_t, A> values(
         svld1_u64(mask.data, reinterpret_cast<const uint64_t*>(addr)));
-    return xsimd::bitwise_cast<xsimd::batch<T, A>>(values);
+    return xsimd::bitwise_cast<T>(values);
   }
 #endif
   static xsimd::batch<T, A>
-  apply(const T* addr, xsimd::batch_bool<T, A> mask, const xsimd::generic&) {
+  apply(const T* addr, xsimd::batch_bool<T, A> mask, const xsimd::common&) {
     return genericMaskLoad(addr, mask);
   }
 
@@ -1604,7 +1409,7 @@ struct GetHalf<int64_t, int32_t, A> {
   template <bool kSecond>
   static xsimd::batch<int64_t, A> apply(
       xsimd::batch<int32_t, A> data,
-      const xsimd::generic&) {
+      const xsimd::common&) {
     constexpr std::size_t input_size = xsimd::batch<int32_t, A>::size;
     constexpr std::size_t half_size = input_size / 2;
 
@@ -1625,13 +1430,7 @@ struct GetHalf<int64_t, int32_t, A> {
   static xsimd::batch<int64_t, A> apply(
       xsimd::batch<int32_t, A> data,
       const xsimd::neon&) {
-    int32x2_t half;
-    if constexpr (!kSecond) {
-      half = vget_low_s32(data);
-    } else {
-      half = vget_high_s32(data);
-    }
-    return vmovl_s32(half);
+    return xsimd::widen(data)[kSecond];
   }
 #endif
 };
@@ -1675,20 +1474,14 @@ struct GetHalf<uint64_t, int32_t, A> {
   static xsimd::batch<uint64_t, A> apply(
       xsimd::batch<int32_t, A> data,
       const xsimd::neon&) {
-    int32x2_t half;
-    if constexpr (!kSecond) {
-      half = vget_low_s32(data);
-    } else {
-      half = vget_high_s32(data);
-    }
-    return vmovl_u32(vreinterpret_u32_s32(half));
+    return xsimd::widen(xsimd::bitwise_cast<uint32_t>(data))[kSecond];
   }
 #endif
 
   template <bool kSecond>
   static xsimd::batch<uint64_t, A> apply(
       xsimd::batch<int32_t, A> data,
-      const xsimd::generic&) {
+      const xsimd::common&) {
     constexpr std::size_t input_size = xsimd::batch<int32_t, A>::size;
     constexpr std::size_t half_size = input_size / 2;
     std::array<int32_t, input_size> input_buffer;
@@ -1727,7 +1520,7 @@ filterHalf(xsimd::batch<int16_t, A> data, int mask, const xsimd::avx2&) {
 template <typename T, typename A>
 struct Filter<T, A, 2> {
   static xsimd::batch<T, A>
-  apply(xsimd::batch<T, A> data, int mask, const xsimd::generic&) {
+  apply(xsimd::batch<T, A> data, int mask, const xsimd::common&) {
     return genericPermute(data, byteSetBits[mask]);
   }
 
@@ -1752,14 +1545,9 @@ struct Filter<T, A, 2> {
     if constexpr (lane_count == 8) {
       // COMPACT has only 32/64-bit forms. Narrow the existing permutation
       // table to 16-bit indices and use TBL for eight 16-bit lanes.
-      const auto low = svld1_s32(svptrue_b32(), byteSetBits[mask]);
-      const auto high = svld1_s32(svptrue_b32(), byteSetBits[mask] + 4);
       const auto indices =
-          svuzp1_u16(svreinterpret_u16_s32(low), svreinterpret_u16_s32(high));
-      using U = xsimd::batch<uint16_t, A>;
-      const auto values = xsimd::bitwise_cast<U>(data);
-      return xsimd::bitwise_cast<xsimd::batch<T, A>>(
-          U(svtbl_u16(values.data, indices)));
+          xsimd::batch<uint16_t, A>::load_unaligned(byteSetBits[mask & 0xff]);
+      return xsimd::swizzle(data, indices);
     }
     T compressed[lane_count]{};
     int idx = 0;
@@ -1773,19 +1561,11 @@ struct Filter<T, A, 2> {
 #endif
 
 #if XSIMD_WITH_NEON64
-  // Narrows the byteSetBits permutation to eight 16-bit lane indices and
-  // compacts with one TBL instead of a store/scalar-gather/load round trip.
   static xsimd::batch<T, A>
-  apply(xsimd::batch<T, A> data, int mask, const xsimd::neon&) {
-    const auto* lanes = byteSetBits[mask & 0xFF];
-    const uint16x8_t idx = vuzp1q_u16(
-        vreinterpretq_u16_s32(vld1q_s32(lanes)),
-        vreinterpretq_u16_s32(vld1q_s32(lanes + 4)));
-    const uint8x16_t bytes =
-        vreinterpretq_u8_u16(vmlaq_n_u16(vdupq_n_u16(0x0100), idx, 0x0202));
-    using U = xsimd::batch<uint8_t, A>;
-    return xsimd::bitwise_cast<xsimd::batch<T, A>>(
-        U(vqtbl1q_u8(xsimd::bitwise_cast<U>(data).data, bytes)));
+  apply(xsimd::batch<T, A> data, int mask, const xsimd::neon64&) {
+    const auto indices =
+        xsimd::batch<uint16_t, A>::load_unaligned(byteSetBits[mask & 0xff]);
+    return xsimd::swizzle(data, indices);
   }
 #endif
 };
@@ -1796,7 +1576,7 @@ struct Filter<T, A, 4> {
   static xsimd::batch<T, A>
   apply(xsimd::batch<T, A> data, int mask, const xsimd::sve&) {
     using U = uint32_t;
-    const auto values = xsimd::bitwise_cast<xsimd::batch<U, A>>(data);
+    const auto values = xsimd::bitwise_cast<U>(data);
     const auto lanes = svindex_u32(0, 1);
     const auto selected = svcmpne_n_u32(
         svptrue_b32(),
@@ -1806,12 +1586,12 @@ struct Filter<T, A, 4> {
             1),
         0);
     const xsimd::batch<U, A> packed(svcompact_u32(selected, values.data));
-    return xsimd::bitwise_cast<xsimd::batch<T, A>>(packed);
+    return xsimd::bitwise_cast<T>(packed);
   }
 #endif
 
   static xsimd::batch<T, A>
-  apply(xsimd::batch<T, A> data, int mask, const xsimd::generic&) {
+  apply(xsimd::batch<T, A> data, int mask, const xsimd::common&) {
     auto vindex = xsimd::batch<int32_t, A>::load_aligned(byteSetBits[mask]);
     return Permute<T, A>::apply(data, vindex, A{});
   }
@@ -1828,7 +1608,7 @@ struct Filter<T, A, 8> {
   static xsimd::batch<T, A>
   apply(xsimd::batch<T, A> data, int mask, const xsimd::sve&) {
     using U = uint64_t;
-    const auto values = xsimd::bitwise_cast<xsimd::batch<U, A>>(data);
+    const auto values = xsimd::bitwise_cast<U>(data);
     const auto lanes = svindex_u64(0, 1);
     const auto selected = svcmpne_n_u64(
         svptrue_b64(),
@@ -1838,13 +1618,15 @@ struct Filter<T, A, 8> {
             1),
         0);
     const xsimd::batch<U, A> packed(svcompact_u64(selected, values.data));
-    return xsimd::bitwise_cast<xsimd::batch<T, A>>(packed);
+    return xsimd::bitwise_cast<T>(packed);
   }
 #endif
 
   static xsimd::batch<T, A>
-  apply(xsimd::batch<T, A> data, int mask, const xsimd::generic&) {
-    return genericPermute(data, byteSetBits[mask]);
+  apply(xsimd::batch<T, A> data, int mask, const xsimd::common&) {
+    const auto indices =
+        xsimd::batch<uint64_t, A>::load_unaligned(byteSetBits[mask]);
+    return xsimd::swizzle(data, indices);
   }
 
 #if XSIMD_WITH_AVX2
@@ -1862,7 +1644,7 @@ struct Filter<T, A, 8> {
 template <typename A>
 struct Crc32<uint64_t, A> {
   static uint32_t
-  apply(uint32_t checksum, uint64_t value, const xsimd::generic&) {
+  apply(uint32_t checksum, uint64_t value, const xsimd::common&) {
     checksum ^= static_cast<uint32_t>(value);
     for (int i = 0; i < 32; ++i) {
       checksum = (checksum >> 1) ^ (0x82F63B78 & -(checksum & 1));
@@ -1921,14 +1703,14 @@ xsimd::batch<T, A> iota(const A&) {
 
 namespace detail {
 
-#if (XSIMD_WITH_SVE && SVE_BITS == 256)
+#if (XSIMD_WITH_SVE && XSIMD_SVE_BITS == 256)
 template <typename T, typename A>
 struct HalfBatchImpl<T, A, std::enable_if_t<std::is_base_of_v<xsimd::sve, A>>> {
   using Type = Batch128<T>;
 };
 #endif
 
-#if (XSIMD_WITH_SVE && SVE_BITS == 128)
+#if (XSIMD_WITH_SVE && XSIMD_SVE_BITS == 128)
 template <typename T, typename A>
 struct HalfBatchImpl<T, A, std::enable_if_t<std::is_base_of_v<xsimd::sve, A>>> {
   using Type = Batch64<T>;
@@ -1950,334 +1732,11 @@ struct HalfBatchImpl<
   using Type = Batch64<T>;
 };
 
-template <typename T, typename U, typename A>
-struct ReinterpretBatch {
-#if XSIMD_WITH_SSE2
-  static xsimd::batch<T, A> apply(xsimd::batch<U, A> data, const xsimd::sse2&) {
-    return xsimd::batch<T, A>(data);
-  }
-#endif
-
-#if XSIMD_WITH_AVX
-  static xsimd::batch<T, A> apply(xsimd::batch<U, A> data, const xsimd::avx&) {
-    return xsimd::batch<T, A>(data);
-  }
-#endif
-};
-
-template <typename T, typename A>
-struct ReinterpretBatch<T, T, A> {
-  static xsimd::batch<T, A> apply(xsimd::batch<T, A> data, const A&) {
-    return data;
-  }
-};
-
-#if XSIMD_WITH_NEON || XSIMD_WITH_NEON64 || XSIMD_WITH_SVE
-
-template <typename A>
-struct ReinterpretBatch<uint8_t, int8_t, A> {
-#if XSIMD_WITH_SVE
-  static xsimd::batch<uint8_t, A> apply(
-      xsimd::batch<int8_t, A> data,
-      const xsimd::sve&) {
-    return svreinterpret_u8_s8(data.data);
-  }
-#endif
-
-#if XSIMD_WITH_NEON
-  static xsimd::batch<uint8_t, A> apply(
-      xsimd::batch<int8_t, A> data,
-      const xsimd::neon&) {
-    return vreinterpret_u8_s8(data.data);
-  }
-#endif
-
-#if XSIMD_WITH_NEON64
-  static xsimd::batch<uint8_t, A> apply(
-      xsimd::batch<int8_t, A> data,
-      const xsimd::neon64&) {
-    return vreinterpretq_u8_s8(data.data);
-  }
-#endif
-};
-
-template <typename A>
-struct ReinterpretBatch<int8_t, uint8_t, A> {
-#if XSIMD_WITH_SVE
-  static xsimd::batch<int8_t, A> apply(
-      xsimd::batch<uint8_t, A> data,
-      const xsimd::sve&) {
-    return svreinterpret_s8_u8(data.data);
-  }
-#endif
-
-#if XSIMD_WITH_NEON
-  static xsimd::batch<int8_t, A> apply(
-      xsimd::batch<uint8_t, A> data,
-      const xsimd::neon&) {
-    return vreinterpret_s8_u8(data.data);
-  }
-#endif
-
-#if XSIMD_WITH_NEON64
-  static xsimd::batch<int8_t, A> apply(
-      xsimd::batch<uint8_t, A> data,
-      const xsimd::neon64&) {
-    return vreinterpretq_s8_u8(data.data);
-  }
-#endif
-};
-
-template <typename A>
-struct ReinterpretBatch<uint16_t, int16_t, A> {
-#if XSIMD_WITH_SVE
-  static xsimd::batch<uint16_t, A> apply(
-      xsimd::batch<int16_t, A> data,
-      const xsimd::sve&) {
-    return svreinterpret_u16_s16(data.data);
-  }
-#endif
-
-#if XSIMD_WITH_NEON
-  static xsimd::batch<uint16_t, A> apply(
-      xsimd::batch<int16_t, A> data,
-      const xsimd::neon&) {
-    return vreinterpret_u16_s16(data.data);
-  }
-#endif
-
-#if XSIMD_WITH_NEON64
-  static xsimd::batch<uint16_t, A> apply(
-      xsimd::batch<int16_t, A> data,
-      const xsimd::neon64&) {
-    return vreinterpretq_u16_s16(data.data);
-  }
-#endif
-};
-
-template <typename A>
-struct ReinterpretBatch<int16_t, uint16_t, A> {
-#if XSIMD_WITH_SVE
-  static xsimd::batch<int16_t, A> apply(
-      xsimd::batch<uint16_t, A> data,
-      const xsimd::sve&) {
-    return svreinterpret_s16_u16(data.data);
-  }
-#endif
-
-#if XSIMD_WITH_NEON
-  static xsimd::batch<int16_t, A> apply(
-      xsimd::batch<uint16_t, A> data,
-      const xsimd::neon&) {
-    return vreinterpret_s16_u16(data.data);
-  }
-#endif
-
-#if XSIMD_WITH_NEON64
-  static xsimd::batch<int16_t, A> apply(
-      xsimd::batch<uint16_t, A> data,
-      const xsimd::neon64&) {
-    return vreinterpretq_s16_u16(data.data);
-  }
-#endif
-};
-
-template <typename A>
-struct ReinterpretBatch<uint32_t, int32_t, A> {
-#if XSIMD_WITH_SVE
-  static xsimd::batch<uint32_t, A> apply(
-      xsimd::batch<int32_t, A> data,
-      const xsimd::sve&) {
-    return svreinterpret_u32_s32(data.data);
-  }
-#endif
-
-#if XSIMD_WITH_NEON
-  static xsimd::batch<uint32_t, A> apply(
-      xsimd::batch<int32_t, A> data,
-      const xsimd::neon&) {
-    return vreinterpret_u32_s32(data.data);
-  }
-#endif
-
-#if XSIMD_WITH_NEON64
-  static xsimd::batch<uint32_t, A> apply(
-      xsimd::batch<int32_t, A> data,
-      const xsimd::neon64&) {
-    return vreinterpretq_u32_s32(data.data);
-  }
-#endif
-};
-
-template <typename A>
-struct ReinterpretBatch<int32_t, uint32_t, A> {
-#if XSIMD_WITH_SVE
-  static xsimd::batch<int32_t, A> apply(
-      xsimd::batch<uint32_t, A> data,
-      const xsimd::sve&) {
-    return svreinterpret_s32_u32(data.data);
-  }
-#endif
-
-#if XSIMD_WITH_NEON
-  static xsimd::batch<int32_t, A> apply(
-      xsimd::batch<uint32_t, A> data,
-      const xsimd::neon&) {
-    return vreinterpret_s32_u32(data.data);
-  }
-#endif
-
-#if XSIMD_WITH_NEON64
-  static xsimd::batch<int32_t, A> apply(
-      xsimd::batch<uint32_t, A> data,
-      const xsimd::neon64&) {
-    return vreinterpretq_s32_u32(data.data);
-  }
-#endif
-};
-
-template <typename A>
-struct ReinterpretBatch<uint64_t, uint32_t, A> {
-#if XSIMD_WITH_SVE
-  static xsimd::batch<uint64_t, A> apply(
-      xsimd::batch<uint32_t, A> data,
-      const xsimd::sve&) {
-    return svreinterpret_u64_u32(data.data);
-  }
-#endif
-
-#if XSIMD_WITH_NEON
-  static xsimd::batch<uint64_t, A> apply(
-      xsimd::batch<uint32_t, A> data,
-      const xsimd::neon&) {
-    return vreinterpret_u64_u32(data.data);
-  }
-#endif
-
-#if XSIMD_WITH_NEON64
-  static xsimd::batch<uint64_t, A> apply(
-      xsimd::batch<uint32_t, A> data,
-      const xsimd::neon64&) {
-    return vreinterpretq_u64_u32(data.data);
-  }
-#endif
-};
-
-template <typename A>
-struct ReinterpretBatch<uint64_t, int64_t, A> {
-#if XSIMD_WITH_SVE
-  static xsimd::batch<uint64_t, A> apply(
-      xsimd::batch<int64_t, A> data,
-      const xsimd::sve&) {
-    return svreinterpret_u64_s64(data.data);
-  }
-#endif
-
-#if XSIMD_WITH_NEON
-  static xsimd::batch<uint64_t, A> apply(
-      xsimd::batch<int64_t, A> data,
-      const xsimd::neon&) {
-    return vreinterpret_u64_s64(data.data);
-  }
-#endif
-
-#if XSIMD_WITH_NEON64
-  static xsimd::batch<uint64_t, A> apply(
-      xsimd::batch<int64_t, A> data,
-      const xsimd::neon64&) {
-    return vreinterpretq_u64_s64(data.data);
-  }
-#endif
-};
-
-template <typename A>
-struct ReinterpretBatch<uint32_t, int64_t, A> {
-#if XSIMD_WITH_SVE
-  static xsimd::batch<uint32_t, A> apply(
-      xsimd::batch<int64_t, A> data,
-      const xsimd::sve&) {
-    return svreinterpret_u32_s64(data.data);
-  }
-#endif
-
-#if XSIMD_WITH_NEON
-  static xsimd::batch<uint32_t, A> apply(
-      xsimd::batch<int64_t, A> data,
-      const xsimd::neon&) {
-    return vreinterpret_u32_s64(data.data);
-  }
-#endif
-
-#if XSIMD_WITH_NEON64
-  static xsimd::batch<uint32_t, A> apply(
-      xsimd::batch<int64_t, A> data,
-      const xsimd::neon64&) {
-    return vreinterpretq_u32_s64(data.data);
-  }
-#endif
-};
-
-template <typename A>
-struct ReinterpretBatch<int64_t, uint64_t, A> {
-#if XSIMD_WITH_SVE
-  static xsimd::batch<int64_t, A> apply(
-      xsimd::batch<uint64_t, A> data,
-      const xsimd::sve&) {
-    return svreinterpret_s64_u64(data.data);
-  }
-#endif
-
-#if XSIMD_WITH_NEON
-  static xsimd::batch<int64_t, A> apply(
-      xsimd::batch<uint64_t, A> data,
-      const xsimd::neon&) {
-    return vreinterpret_s64_u64(data.data);
-  }
-#endif
-
-#if XSIMD_WITH_NEON64
-  static xsimd::batch<int64_t, A> apply(
-      xsimd::batch<uint64_t, A> data,
-      const xsimd::neon64&) {
-    return vreinterpretq_s64_u64(data.data);
-  }
-#endif
-};
-
-template <typename A>
-struct ReinterpretBatch<uint32_t, uint64_t, A> {
-#if XSIMD_WITH_SVE
-  static xsimd::batch<uint32_t, A> apply(
-      xsimd::batch<uint64_t, A> data,
-      const xsimd::sve&) {
-    return svreinterpret_u32_u64(data.data);
-  }
-#endif
-
-#if XSIMD_WITH_NEON
-  static xsimd::batch<uint32_t, A> apply(
-      xsimd::batch<uint64_t, A> data,
-      const xsimd::neon&) {
-    return vreinterpret_u32_u64(data.data);
-  }
-#endif
-
-#if XSIMD_WITH_NEON64
-  static xsimd::batch<uint32_t, A> apply(
-      xsimd::batch<uint64_t, A> data,
-      const xsimd::neon64&) {
-    return vreinterpretq_u32_u64(data.data);
-  }
-#endif
-};
-
-#endif
-
 } // namespace detail
 
 template <typename T, typename U, typename A>
-xsimd::batch<T, A> reinterpretBatch(xsimd::batch<U, A> data, const A& arch) {
-  return detail::ReinterpretBatch<T, U, A>::apply(data, arch);
+xsimd::batch<T, A> reinterpretBatch(xsimd::batch<U, A> data, const A&) {
+  return xsimd::bitwise_cast<T>(data);
 }
 
 template <typename A>

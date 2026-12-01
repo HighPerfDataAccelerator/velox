@@ -26,6 +26,7 @@
     (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__) &&                    \
     __has_include(<arm_neon_sve_bridge.h>)
 #include <arm_neon_sve_bridge.h>
+#include <xsimd/xsimd.hpp>
 #define VELOX_ARM_SVE_BDEP_AVAILABLE 1
 #else
 #define VELOX_ARM_SVE_BDEP_AVAILABLE 0
@@ -66,13 +67,13 @@ inline uint64_t loadFields(const uint8_t* input, unsigned startShift) {
 }
 
 template <typename T>
-inline void storeFour(T* output, uint32x4_t values) {
+inline void storeFour(T* output, xsimd::batch<uint32_t, xsimd::neon64> values) {
   if constexpr (sizeof(T) == 4) {
-    vst1q_s32(output, vreinterpretq_s32_u32(values));
+    xsimd::bitwise_cast<int32_t>(values).store_unaligned(output);
   } else {
-    vst1q_s64(output, vreinterpretq_s64_u64(vmovl_u32(vget_low_u32(values))));
-    vst1q_s64(
-        output + 2, vreinterpretq_s64_u64(vmovl_u32(vget_high_u32(values))));
+    const auto halves = xsimd::widen(values);
+    xsimd::bitwise_cast<int64_t>(halves[0]).store_unaligned(output);
+    xsimd::bitwise_cast<int64_t>(halves[1]).store_unaligned(output + 2);
   }
 }
 
@@ -86,20 +87,21 @@ inline void emitPair(const uint8_t* input, unsigned startShift, T* output) {
       svset_neonq_u64(svdup_n_u64(0), packed),
       svdup_n_u64(Layout<Width>::kMask));
   const auto words = svget_neonq_u64(expanded);
+  const xsimd::batch<uint64_t, xsimd::neon64> batch(words);
   if constexpr (Layout<Width>::kSlotBits == 8) {
-    const auto bytes = vreinterpretq_u8_u64(words);
-    const auto lo = vmovl_u8(vget_low_u8(bytes));
-    const auto hi = vmovl_u8(vget_high_u8(bytes));
-    storeFour(output + FirstValue, vmovl_u16(vget_low_u16(lo)));
-    storeFour(output + FirstValue + 4, vmovl_u16(vget_high_u16(lo)));
-    storeFour(output + FirstValue + 8, vmovl_u16(vget_low_u16(hi)));
-    storeFour(output + FirstValue + 12, vmovl_u16(vget_high_u16(hi)));
+    const auto halves = xsimd::widen(xsimd::bitwise_cast<uint8_t>(batch));
+    const auto low = xsimd::widen(halves[0]);
+    const auto high = xsimd::widen(halves[1]);
+    storeFour(output + FirstValue, low[0]);
+    storeFour(output + FirstValue + 4, low[1]);
+    storeFour(output + FirstValue + 8, high[0]);
+    storeFour(output + FirstValue + 12, high[1]);
   } else if constexpr (Layout<Width>::kSlotBits == 16) {
-    const auto halves = vreinterpretq_u16_u64(words);
-    storeFour(output + FirstValue, vmovl_u16(vget_low_u16(halves)));
-    storeFour(output + FirstValue + 4, vmovl_u16(vget_high_u16(halves)));
+    const auto halves = xsimd::widen(xsimd::bitwise_cast<uint16_t>(batch));
+    storeFour(output + FirstValue, halves[0]);
+    storeFour(output + FirstValue + 4, halves[1]);
   } else {
-    storeFour(output + FirstValue, vreinterpretq_u32_u64(words));
+    storeFour(output + FirstValue, xsimd::bitwise_cast<uint32_t>(batch));
   }
 }
 
@@ -192,17 +194,15 @@ inline int32_t unpackSelectedPrefix(
     int32_t i = 0;
     for (; i + 32 <= count; i += 32) {
       // Check every row: endpoints alone are insufficient with duplicates.
-      uint32x4_t mismatch = vdupq_n_u32(0);
-      const int32x4_t offsets{0, 1, 2, 3};
-      const auto base = vaddq_s32(vdupq_n_s32(rows[i]), offsets);
-      for (int32_t j = 0; j < 32; j += 4) {
-        const auto expected = vaddq_s32(base, vdupq_n_s32(j));
-        mismatch = vorrq_u32(
-            mismatch,
-            vreinterpretq_u32_s32(
-                vsubq_s32(vld1q_s32(rows + i + j), expected)));
+      using Rows = xsimd::batch<uint32_t, xsimd::neon64>;
+      auto mismatch = Rows(uint32_t{0});
+      const auto base = Rows(static_cast<uint32_t>(rows[i])) + Rows{0, 1, 2, 3};
+      for (int32_t j = 0; j < 32; j += Rows::size) {
+        const auto actual = xsimd::bitwise_cast<uint32_t>(
+            xsimd::batch<int32_t, xsimd::neon64>::load_unaligned(rows + i + j));
+        mismatch |= actual ^ (base + Rows(static_cast<uint32_t>(j)));
       }
-      if (vmaxvq_u32(mismatch) != 0) {
+      if (xsimd::reduce_max(mismatch) != 0) {
         break;
       }
       const auto firstBit = int64_t{rows[i]} * width + bitOffset;

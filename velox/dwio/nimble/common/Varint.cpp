@@ -420,7 +420,8 @@ bulkVarintDecodeBmi2Table(uint64_t& n, const char* pos, T*& output) {
   constexpr int kChunkLen = 6;
   // Control bit pattern for uniform single-byte chunks.
   // cb=0: all 6 bytes are terminators (6 single-byte varints).
-  constexpr double kAllSingleByteCb = 0.0;
+  using Pair = xsimd::batch<uint64_t, xsimd::neon64>;
+  constexpr uint64_t kAllSingleByteCb = 0;
 
   svuint64_t carryover = svdup_n_u64(0);
   svuint64_t carryoverBits = svdup_n_u64(0);
@@ -430,18 +431,15 @@ bulkVarintDecodeBmi2Table(uint64_t& n, const char* pos, T*& output) {
     pos += kChunkLen;
 
     svuint64_t svWord = svdup_n_u64(*reinterpret_cast<const uint64_t*>(pos));
-    uint64x2_t cb = svget_neonq(svbext_u64(svWord, kControlMask));
-    float64x2_t fb = vreinterpretq_f64_u64(cb);
-    float64x2_t fob = vreinterpretq_f64_u64(svget_neonq(carryoverBits));
+    const auto gb = Pair(svget_neonq(svbext_u64(svWord, kControlMask))).get(0);
 
     // If there is no carryover from a previous chunk and we see a run of
     // single-byte varints, break out so the caller can use the dedicated
     // fast path.
-    if ((fob[0] == 0.0) && (fb[0] == kAllSingleByteCb)) {
+    if (Pair(svget_neonq(carryoverBits)).get(0) == 0 &&
+        gb == kAllSingleByteCb) {
       return pos;
     }
-
-    uint64_t gb = cb[0];
 
     // Case 63 (all continuation bytes) requires accumulating carryover
     // rather than replacing it. This case is extremely rare
@@ -458,44 +456,30 @@ bulkVarintDecodeBmi2Table(uint64_t& n, const char* pos, T*& output) {
     // harmless zero writes that will be overwritten by subsequent iterations
 
     svuint64_t valueMasks0 =
-        svset_neonq(svundef_u64(), vld1q_u64(&(info.valueMasks[0])));
-    svuint64_t valueMasks1 =
-        svset_neonq(svundef_u64(), vld1q_u64(&(info.valueMasks[2])));
-    svuint64_t valueMasks2 =
-        svset_neonq(svundef_u64(), vld1q_u64(&(info.valueMasks[4])));
+        svset_neonq(svundef_u64(), Pair::load_unaligned(info.valueMasks).data);
+    svuint64_t valueMasks1 = svset_neonq(
+        svundef_u64(), Pair::load_unaligned(info.valueMasks + 2).data);
+    svuint64_t valueMasks2 = svset_neonq(
+        svundef_u64(), Pair::load_unaligned(info.valueMasks + 4).data);
 
     svuint64_t svo0 = svbext_u64(svWord, valueMasks0);
     svuint64_t svo1 = svbext_u64(svWord, valueMasks1);
     svuint64_t svo2 = svbext_u64(svWord, valueMasks2);
 
-    uint64x2_t vo0 = svget_neonq(svo0);
-    uint64x2_t vo1 = svget_neonq(svo1);
-    uint64x2_t vo2 = svget_neonq(svo2);
-
-    auto outputPtr = output;
-
-    uint64x2_t cvo0 = svget_neonq((svo0 << carryoverBits) | carryover);
-
+    const Pair first(svget_neonq(svo0));
+    const Pair second(svget_neonq(svo1));
+    const Pair third(svget_neonq(svo2));
+    const Pair carried(svget_neonq((svo0 << carryoverBits) | carryover));
+    output[0] = static_cast<T>(carried.get(0));
+    output[1] = static_cast<T>(first.get(1));
     if constexpr (sizeof(T) == 8) {
-      vst1q_lane_u64(outputPtr, cvo0, 0);
-      vst1q_lane_u64(outputPtr + 1, vo0, 1);
-      vst1q_u64(outputPtr + 2, vo1);
-      vst1q_u64(outputPtr + 4, vo2);
-    } else if constexpr (sizeof(T) == 4) {
-      vst1q_lane_u32(outputPtr, vreinterpretq_u32_u64(cvo0), 0);
-      vst1q_lane_u32(outputPtr + 1, vreinterpretq_u32_u64(vo0), 2);
-      svst1w_u64(svwhilelt_b32_u64(0, 4), outputPtr + 2, svo1);
-      svst1w_u64(svwhilelt_b32_u64(0, 4), outputPtr + 4, svo2);
-    } else if constexpr (sizeof(T) == 2) {
-      vst1q_lane_u16(outputPtr, vreinterpretq_u16_u64(cvo0), 0);
-      vst1q_lane_u16(outputPtr + 1, vreinterpretq_u16_u64(vo0), 4);
-      svst1h_u64(svwhilelt_b16_u64(0, 8), outputPtr + 2, svo1);
-      svst1h_u64(svwhilelt_b16_u64(0, 8), outputPtr + 4, svo2);
-    } else if constexpr (sizeof(T) == 1) {
-      vst1q_lane_u8(outputPtr, vreinterpretq_u8_u64(cvo0), 0);
-      vst1q_lane_u8(outputPtr + 1, vreinterpretq_u8_u64(vo0), 8);
-      svst1b_u64(svwhilelt_b8_u64(0, 16), outputPtr + 2, svo1);
-      svst1b_u64(svwhilelt_b8_u64(0, 16), outputPtr + 4, svo2);
+      second.store_unaligned(output + 2);
+      third.store_unaligned(output + 4);
+    } else {
+      output[2] = static_cast<T>(second.get(0));
+      output[3] = static_cast<T>(second.get(1));
+      output[4] = static_cast<T>(third.get(0));
+      output[5] = static_cast<T>(third.get(1));
     }
 
     output += info.numCompleted;

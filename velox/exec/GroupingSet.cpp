@@ -20,10 +20,10 @@
 #if defined(__linux__) && defined(__aarch64__) && \
     defined(__ARM_FEATURE_SVE) && defined(__AARCH64EL__)
 #define VELOX_HAS_VERA_GROUP_KEY_RUNS 1
-#include <arm_neon.h>
 #include <arm_sve.h>
 #include <asm/hwcap.h>
 #include <sys/auxv.h>
+#include <xsimd/xsimd.hpp>
 #else
 #define VELOX_HAS_VERA_GROUP_KEY_RUNS 0
 #endif
@@ -80,8 +80,10 @@ struct GroupSourceField {
     static_assert(sizeof(StringView) == 16);
     auto* v = reinterpret_cast<const uint8_t*>(
         static_cast<const StringView*>(values) + row);
-    const auto difference = veorq_u8(vld1q_u8(v - 16), vld1q_u8(v));
-    if (vmaxvq_u8(difference) == 0) {
+    using Bytes = xsimd::batch<uint8_t, xsimd::neon64>;
+    const auto difference =
+        Bytes::load_unaligned(v - 16) ^ Bytes::load_unaligned(v);
+    if (xsimd::reduce_max(difference) == 0) {
       return true;
     }
     const auto* views = static_cast<const StringView*>(values);
@@ -89,8 +91,8 @@ struct GroupSourceField {
     const auto& right = views[row];
     // A matching low word proves equal length and a matching four-byte
     // prefix. Long strings can occupy distinct addresses in flat inputs.
-    if (vmaxv_u8(vget_low_u8(difference)) != 0 || left.isInline() ||
-        left.size() > 64) {
+    if (xsimd::bitwise_cast<uint64_t>(difference).get(0) != 0 ||
+        left.isInline() || left.size() > 64) {
       return false;
     }
     const auto* a = reinterpret_cast<const uint8_t*>(left.data());

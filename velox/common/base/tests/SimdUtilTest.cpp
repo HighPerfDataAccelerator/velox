@@ -15,6 +15,9 @@
  */
 
 #include "velox/common/base/SimdUtil.h"
+#include <array>
+#include <numeric>
+
 #include <folly/Random.h>
 #include "velox/common/memory/RawVector.h"
 #include "velox/common/time/Timer.h"
@@ -213,6 +216,19 @@ TEST_F(SimdUtilTest, gather16) {
   EXPECT_EQ(0, resultPtr[2 * kBatchSize - 1]);
 }
 
+#if XSIMD_WITH_AVX2
+TEST_F(SimdUtilTest, explicitAvx2GatherMask) {
+  using A = xsimd::avx2;
+  using Batch = xsimd::batch<int32_t, A>;
+  const uint64_t bitmap = 0x8000000000000001ULL;
+  const Batch indices{0, 1, 63, 32, 0, 1, 63, 32};
+  for (int n = 0; n <= Batch::size; ++n) {
+    EXPECT_EQ(
+        simd::gather8Bits(&bitmap, indices, n, A{}), 0x55 & bits::lowMask(n));
+  }
+}
+#endif
+
 TEST_F(SimdUtilTest, gatherBits) {
   // Even bits set, odd not set.
   uint64_t data[2] = {0x5555555555555555, 0x5555555555555555};
@@ -294,6 +310,28 @@ void testFilter(std::initializer_list<T> data) {
 }
 
 } // namespace
+
+#if XSIMD_WITH_NEON64
+TEST_F(SimdUtilTest, neonFilterMasks) {
+  auto check = []<typename T>() {
+    using Batch = xsimd::batch<T, xsimd::neon64>;
+    std::array<T, Batch::size> input;
+    std::iota(input.begin(), input.end(), T{101});
+    const auto data = Batch::load_unaligned(input.data());
+    for (uint32_t mask = 0; mask < (1u << Batch::size); ++mask) {
+      const auto result = simd::filter(data, mask, xsimd::neon64{});
+      size_t out = 0;
+      for (size_t lane = 0; lane < input.size(); ++lane) {
+        if (mask & (1u << lane)) {
+          ASSERT_EQ(result.get(out++), input[lane]) << mask;
+        }
+      }
+    }
+  };
+  check.template operator()<int16_t>();
+  check.template operator()<int32_t>();
+}
+#endif
 
 TEST_F(SimdUtilTest, filter16) {
   testFilter<int16_t>({
@@ -387,9 +425,9 @@ TEST_F(SimdUtilTest, crc32) {
   EXPECT_EQ(checksum, 3531890030);
   checksum = simd::crc32U64(0, 987654321);
   EXPECT_EQ(checksum, 121285919);
-  checksum = simd::crc32U64(0, 123456789, xsimd::generic{});
+  checksum = simd::crc32U64(0, 123456789, xsimd::common{});
   EXPECT_EQ(checksum, 3531890030);
-  checksum = simd::crc32U64(0, 987654321, xsimd::generic{});
+  checksum = simd::crc32U64(0, 987654321, xsimd::common{});
   EXPECT_EQ(checksum, 121285919);
 }
 

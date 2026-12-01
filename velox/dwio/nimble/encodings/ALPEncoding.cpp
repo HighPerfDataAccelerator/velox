@@ -130,7 +130,6 @@ void ALPEncoding<T>::decodeBulkValues(
     int factor,
     cppDataType* output) {
   using UnsignedBatch = xsimd::batch<uint64_t>;
-  using SignedBatch = xsimd::batch<int64_t>;
   using DoubleBatch = xsimd::batch<double>;
   constexpr auto kDecodeBatchSize =
       static_cast<vector_size_t>(DoubleBatch::size);
@@ -144,7 +143,7 @@ void ALPEncoding<T>::decodeBulkValues(
     const auto zigZag = UnsignedBatch::load_unaligned(encodedValues + row);
     const auto signedBits =
         (zigZag >> 1) ^ (UnsignedBatch(0) - (zigZag & UnsignedBatch(1)));
-    const auto integers = xsimd::bitwise_cast<SignedBatch>(signedBits);
+    const auto integers = xsimd::bitwise_cast<int64_t>(signedBits);
     const auto restored = xsimd::batch_cast<double>(integers) *
         factorMultiplier / exponentMultiplier;
     restored.store_unaligned(output + row);

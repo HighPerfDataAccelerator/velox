@@ -31,7 +31,7 @@
 
 #if defined(__linux__) && defined(__aarch64__) && defined(__ARM_FEATURE_SVE)
 #if defined(__AARCH64EL__)
-#include <arm_neon.h>
+#include <xsimd/xsimd.hpp>
 #endif
 #include <arm_sve.h>
 #include <asm/hwcap.h>
@@ -689,30 +689,29 @@ inline int packVeraDenseJoinHits(
   if (first > static_cast<uint32_t>(INT32_MAX - kWidth + 1)) {
     return 0;
   }
-  const uint32x4_t lane{0, 1, 2, 3};
-  auto expected = vaddq_u32(vdupq_n_u32(first), lane);
-  auto mismatch = vdupq_n_u32(0);
-  for (int i = 0; i < kWidth; i += 4) {
-    const auto rows = vreinterpretq_u32_s32(vld1q_s32(ids + i));
-    mismatch = vorrq_u32(mismatch, veorq_u32(rows, expected));
-    expected = vaddq_u32(expected, vdupq_n_u32(4));
+  using Rows = xsimd::batch<uint32_t, xsimd::neon64>;
+  const auto lane = Rows{0, 1, 2, 3};
+  auto mismatch = Rows(0u);
+  for (int i = 0; i < kWidth; i += Rows::size) {
+    const auto rows = xsimd::bitwise_cast<uint32_t>(
+        xsimd::batch<int32_t, xsimd::neon64>::load_unaligned(ids + i));
+    mismatch |= rows ^ (Rows(first + i) + lane);
   }
-  if (vmaxvq_u32(mismatch)) {
+  if (xsimd::reduce_max(mismatch)) {
     return 0;
   }
 
   const auto* heads = hits + first;
-  const uint8x8_t weights{1, 2, 4, 8, 16, 32, 64, 128};
-  auto mask8 = [&](char* const* src) {
-    uint64x2x4_t words;
-    std::memcpy(&words, src, sizeof(words));
-    auto flags4 = [](uint64x2_t a, uint64x2_t b) {
-      return vmovn_u32(vcombine_u32(vmovn_u64(vtstq_u64(a, a)),
-                                    vmovn_u64(vtstq_u64(b, b))));
-    };
-    const auto flags = vmovn_u16(vcombine_u16(
-        flags4(words.val[0], words.val[1]), flags4(words.val[2], words.val[3])));
-    return static_cast<unsigned>(vaddv_u8(vand_u8(flags, weights)));
+  auto mask8 = [](char* const* src) {
+    using Bytes = xsimd::batch<uint8_t, xsimd::neon64>;
+    using Words = xsimd::batch<uint64_t, xsimd::neon64>;
+    unsigned bits = 0;
+    for (int i = 0; i < 8; i += Words::size) {
+      const auto words = xsimd::bitwise_cast<uint64_t>(
+          Bytes::load_unaligned(reinterpret_cast<const uint8_t*>(src + i)));
+      bits |= static_cast<unsigned>((words != Words(uint64_t{0})).mask()) << i;
+    }
+    return bits;
   };
   unsigned mask = mask8(heads) | (mask8(heads + 8) << 8);
   while (mask) {
@@ -1072,25 +1071,15 @@ FOLLY_NOINLINE void HashTable<ignoreNullKeys>::probeRepeatedNormalizedKeys(
     runStarts[0] = begin;
     int32_t row = begin + 1;
     for (; end - row >= 8; row += 8) {
-      // Narrow eight adjacent 64-bit equality comparisons to one byte per row.
-      const auto eq01 =
-          vceqq_u64(vld1q_u64(keys + row), vld1q_u64(keys + row - 1));
-      const auto eq23 =
-          vceqq_u64(vld1q_u64(keys + row + 2), vld1q_u64(keys + row + 1));
-      const auto eq45 =
-          vceqq_u64(vld1q_u64(keys + row + 4), vld1q_u64(keys + row + 3));
-      const auto eq67 =
-          vceqq_u64(vld1q_u64(keys + row + 6), vld1q_u64(keys + row + 5));
-      const auto low =
-          vuzp1q_u32(vreinterpretq_u32_u64(eq01), vreinterpretq_u32_u64(eq23));
-      const auto high =
-          vuzp1q_u32(vreinterpretq_u32_u64(eq45), vreinterpretq_u32_u64(eq67));
-      const auto equal = vmovn_u16(
-          vuzp1q_u16(vreinterpretq_u16_u32(low), vreinterpretq_u16_u32(high)));
-      uint64_t changes =
-          ~vget_lane_u64(vreinterpret_u64_u8(equal), 0) & 0x0101010101010101ULL;
+      using Keys = xsimd::batch<uint64_t, xsimd::neon64>;
+      unsigned changes = 0;
+      for (int i = 0; i < 8; i += Keys::size) {
+        const auto current = Keys::load_unaligned(keys + row + i);
+        const auto previous = Keys::load_unaligned(keys + row + i - 1);
+        changes |= static_cast<unsigned>((current != previous).mask()) << i;
+      }
       while (changes) {
-        runStarts[numRuns++] = row + __builtin_ctzll(changes) / 8;
+        runStarts[numRuns++] = row + __builtin_ctz(changes);
         changes &= changes - 1;
       }
     }

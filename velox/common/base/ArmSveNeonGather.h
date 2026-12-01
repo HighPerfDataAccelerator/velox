@@ -22,6 +22,7 @@
 
 #if defined(__ARM_FEATURE_SVE) && __has_include(<arm_neon_sve_bridge.h>)
 #include <arm_neon_sve_bridge.h>
+#include <xsimd/xsimd.hpp>
 #define VELOX_SVE_NEON_GATHER_AVAILABLE 1
 
 namespace facebook::velox::simd::arm_detail {
@@ -70,7 +71,7 @@ gather32Active(const T* base, int32x4_t indices, svbool_t active) {
     alignas(16) int32_t offsets[4];
     alignas(16) uint32_t enabled[4];
     alignas(16) T values[4]{};
-    vst1q_s32(offsets, indices);
+    xsimd::batch<int32_t, xsimd::neon64>(indices).store_aligned(offsets);
     svst1_u32(
         svptrue_pat_b32(SV_VL4), enabled, svdup_u32_z(active, ~uint32_t{0}));
     for (int lane = 0; lane < 4; ++lane) {
@@ -106,13 +107,9 @@ inline Neon32<T> maskGather32(
   // Masked-off lanes are never dereferenced, even when their indices point
   // into inaccessible memory. Preserve source bits, including NaN payloads.
   const auto gathered = gather32Active<T, kScale>(base, indices, active);
-  if constexpr (std::is_same_v<T, float>) {
-    return vbslq_f32(mask, gathered, source);
-  } else if constexpr (std::is_same_v<T, uint32_t>) {
-    return vbslq_u32(mask, gathered, source);
-  } else {
-    return vbslq_s32(mask, gathered, source);
-  }
+  using Batch = xsimd::batch<T, xsimd::neon64>;
+  using Mask = xsimd::batch_bool<T, xsimd::neon64>;
+  return xsimd::select(Mask(mask), Batch(gathered), Batch(source)).data;
 }
 
 template <typename T, int kScale>
@@ -159,13 +156,9 @@ inline Neon64<T> maskGather64(
   const auto active =
       svcmpne_n_u64(lanes, svset_neonq_u64(svdup_n_u64(0), mask), 0);
   const auto gathered = gather64Active<T, kScale>(base, indices, active);
-  if constexpr (std::is_same_v<T, double>) {
-    return vbslq_f64(mask, gathered, source);
-  } else if constexpr (std::is_same_v<T, uint64_t>) {
-    return vbslq_u64(mask, gathered, source);
-  } else {
-    return vbslq_s64(mask, gathered, source);
-  }
+  using Batch = xsimd::batch<T, xsimd::neon64>;
+  using Mask = xsimd::batch_bool<T, xsimd::neon64>;
+  return xsimd::select(Mask(mask), Batch(gathered), Batch(source)).data;
 }
 
 } // namespace facebook::velox::simd::arm_detail

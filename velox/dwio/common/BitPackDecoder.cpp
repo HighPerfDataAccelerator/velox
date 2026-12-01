@@ -292,15 +292,14 @@ void unpack(
         bitOffset + int64_t{rows[numSafeRows - 1]} * bitWidth <=
             std::numeric_limits<int32_t>::max()) {
       using I = xsimd::batch<int32_t>;
-      using U = xsimd::batch<uint32_t>;
       for (; i + I::size <= numSafeRows; i += I::size) {
         const auto positions = I::load_unaligned(rows.data() + i) *
                 static_cast<int32_t>(bitWidth) +
             static_cast<int32_t>(bitOffset);
         const auto words = simd::gather<uint32_t, int32_t, 1>(
             reinterpret_cast<const uint32_t*>(bits), positions >> 3);
-        const auto shifts = xsimd::bitwise_cast<U>(positions & 7);
-        const auto values = xsimd::bitwise_cast<I>(
+        const auto shifts = xsimd::bitwise_cast<uint32_t>(positions & 7);
+        const auto values = xsimd::bitwise_cast<int32_t>(
             (words >> shifts) & static_cast<uint32_t>(mask));
         if constexpr (std::is_same_v<T, int32_t>) {
           values.store_unaligned(result + i);
