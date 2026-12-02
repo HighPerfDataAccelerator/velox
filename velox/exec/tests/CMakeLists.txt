@@ -141,8 +141,7 @@ set(
   HashTableSerializationTest.cpp
   SortBufferTest.cpp
   VectorHasherTest.cpp
-  VectorHasherAdaptiveTest.cpp
-  HashBuildAdaptiveTest.cpp
+  HashBuildBatchStoreTest.cpp
   RowContainerBatchStoreTest.cpp
   RowContainerFixedExtractionTest.cpp
   VectorHasherBatchReuseTest.cpp

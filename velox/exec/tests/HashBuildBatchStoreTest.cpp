@@ -21,8 +21,8 @@
 #include <map>
 
 namespace facebook::velox::exec::test {
-class HashBuildAdaptiveTest : public testing::Test,
-                              public velox::test::VectorTestBase {
+class HashBuildBatchStoreTest : public testing::Test,
+                                public velox::test::VectorTestBase {
  protected:
   static void SetUpTestSuite() {
     memory::MemoryManager::testingSetInstance(memory::MemoryManager::Options{});
@@ -30,8 +30,6 @@ class HashBuildAdaptiveTest : public testing::Test,
 
   struct Result {
     std::map<std::string, int> rows;
-    uint64_t analysisRows{0};
-    uint64_t abandonedDictionaries{0};
     uint64_t batchStoredRows{0};
     uint64_t scalarStoredRows{0};
   };
@@ -65,26 +63,17 @@ class HashBuildAdaptiveTest : public testing::Test,
         nullAsValue);
   }
 
-  Result run(
-      const core::HashJoinNodePtr& plan,
-      bool enabled,
-      int dedupPct,
-      bool batchStore = false) {
+  Result run(const core::HashJoinNodePtr& plan, bool batchStore) {
     auto context = core::QueryCtx::create(
         nullptr,
         core::QueryConfig({
-            {core::QueryConfig::kHashJoinAdaptiveValueIdsEnabled,
-             enabled ? "true" : "false"},
-            {core::QueryConfig::kHashJoinAdaptiveValueIdsMinRows, "32"},
-            {core::QueryConfig::kHashJoinAdaptiveValueIdsMinDistinctPct, "80"},
             {core::QueryConfig::kHashBuildBatchStoreEnabled,
              batchStore ? "true" : "false"},
-            {core::QueryConfig::kAbandonDedupHashMapMinPct,
-             std::to_string(dedupPct)},
+            {core::QueryConfig::kAbandonDedupHashMapMinPct, "0"},
             {core::QueryConfig::kPreferredOutputBatchRows, "17"},
         }));
     auto task = Task::create(
-        "adaptive-append-test",
+        "batch-store-test",
         core::PlanFragment(plan),
         0,
         context,
@@ -101,14 +90,6 @@ class HashBuildAdaptiveTest : public testing::Test,
     EXPECT_TRUE(task->isFinished());
     for (auto& pipeline : task->taskStats().pipelineStats) {
       for (auto& op : pipeline.operatorStats) {
-        if (auto it = op.runtimeStats.find("valueIdAnalysisRows");
-            it != op.runtimeStats.end()) {
-          result.analysisRows += it->second.sum;
-        }
-        if (auto it = op.runtimeStats.find("valueIdAbandonedDictionaries");
-            it != op.runtimeStats.end()) {
-          result.abandonedDictionaries += it->second.sum;
-        }
         if (auto it = op.runtimeStats.find("hashBuildBatchStoredRows");
             it != op.runtimeStats.end()) {
           result.batchStoredRows += it->second.sum;
@@ -123,79 +104,7 @@ class HashBuildAdaptiveTest : public testing::Test,
   }
 };
 
-TEST_F(HashBuildAdaptiveTest, dedupEligibleAppendIntegerJoins) {
-  auto probe = makeFlatVector<int64_t>(
-      257,
-      [](auto row) { return row * 2; },
-      velox::test::VectorMaker::nullEvery(11));
-  auto build = makeFlatVector<int64_t>(
-      129,
-      [](auto row) { return row; },
-      velox::test::VectorMaker::nullEvery(13));
-  for (auto type : {core::JoinType::kLeftSemiFilter, core::JoinType::kAnti}) {
-    auto plan = join(probe, {build, build, build}, type);
-    ASSERT_TRUE(plan->canDropDuplicates());
-    auto original = run(plan, false, 0);
-    auto adapted = run(plan, true, 0);
-    EXPECT_EQ(adapted.rows, original.rows);
-    EXPECT_GT(adapted.analysisRows, 0);
-    EXPECT_GT(adapted.abandonedDictionaries, 0);
-    EXPECT_EQ(original.analysisRows, 0);
-    EXPECT_FALSE(adapted.rows.empty());
-  }
-}
-
-TEST_F(HashBuildAdaptiveTest, dictionaryStringsAndNullAsValue) {
-  auto probe = makeFlatVector<std::string>(257, [](auto row) {
-    return "long-adaptive-key-" + std::to_string(row * 2);
-  });
-  auto base = makeFlatVector<std::string>(
-      129,
-      [](auto row) { return "long-adaptive-key-" + std::to_string(row); },
-      velox::test::VectorMaker::nullEvery(13));
-  auto indices = makeIndices(258, [](auto row) { return row % 129; });
-  auto build = BaseVector::wrapInDictionary(nullptr, indices, 258, base);
-  for (bool nullAsValue : {false, true}) {
-    auto plan = join(
-        probe,
-        {build, base},
-        core::JoinType::kLeftSemiFilter,
-        false,
-        nullAsValue);
-    auto adapted = run(plan, true, 0);
-    EXPECT_EQ(adapted.rows, run(plan, false, 0).rows);
-    EXPECT_GT(adapted.analysisRows, 0);
-  }
-}
-
-TEST_F(HashBuildAdaptiveTest, actualDedupAndCountingRetainLegacyAnalysis) {
-  auto probe = makeFlatVector<int64_t>({1, 2, 2, 3, 129});
-  auto build = makeFlatVector<int64_t>(129, [](auto row) { return row; });
-  for (auto type : {core::JoinType::kLeftSemiFilter, core::JoinType::kAnti}) {
-    auto plan = join(probe, {build, build}, type);
-    auto adapted = run(plan, true, 100);
-    EXPECT_EQ(adapted.rows, run(plan, false, 100).rows);
-    EXPECT_EQ(adapted.analysisRows, 0);
-  }
-  for (auto type :
-       {core::JoinType::kCountingLeftSemiFilter,
-        core::JoinType::kCountingAnti}) {
-    auto plan = join(probe, {build, build}, type);
-    auto adapted = run(plan, true, 0);
-    EXPECT_EQ(adapted.rows, run(plan, false, 0).rows);
-    EXPECT_EQ(adapted.analysisRows, 0);
-  }
-}
-
-TEST_F(HashBuildAdaptiveTest, nullAwareAntiPreservesEmptyOutput) {
-  auto probe = makeFlatVector<int64_t>({1, 2, 3, 129});
-  auto build = makeNullableFlatVector<int64_t>({1, 2, std::nullopt});
-  auto plan = join(probe, {build}, core::JoinType::kAnti, true);
-  EXPECT_TRUE(run(plan, false, 0).rows.empty());
-  EXPECT_TRUE(run(plan, true, 0).rows.empty());
-}
-
-TEST_F(HashBuildAdaptiveTest, batchStoreDenseSparseAndSmallInputs) {
+TEST_F(HashBuildBatchStoreTest, batchStoreDenseSparseAndSmallInputs) {
   auto probe = makeFlatVector<int64_t>(257, [](auto row) { return row * 2; });
   auto dense = makeFlatVector<int64_t>(129, [](auto row) { return row; });
   auto sparse = makeFlatVector<int64_t>(
@@ -206,8 +115,8 @@ TEST_F(HashBuildAdaptiveTest, batchStoreDenseSparseAndSmallInputs) {
   for (auto type : {core::JoinType::kLeftSemiFilter, core::JoinType::kAnti}) {
     for (auto input : {dense, sparse, small}) {
       auto plan = join(probe, {input, input}, type);
-      auto batched = run(plan, false, 0, true);
-      EXPECT_EQ(batched.rows, run(plan, false, 0, false).rows);
+      auto batched = run(plan, true);
+      EXPECT_EQ(batched.rows, run(plan, false).rows);
       if (input == dense) {
         EXPECT_EQ(batched.batchStoredRows, 258);
         EXPECT_EQ(batched.scalarStoredRows, 0);
@@ -219,7 +128,7 @@ TEST_F(HashBuildAdaptiveTest, batchStoreDenseSparseAndSmallInputs) {
   }
 }
 
-TEST_F(HashBuildAdaptiveTest, batchStoreNullableOuterKeys) {
+TEST_F(HashBuildBatchStoreTest, batchStoreNullableOuterKeys) {
   auto probe = makeFlatVector<int64_t>(257, [](auto row) { return row * 2; });
   auto build = makeFlatVector<int64_t>(
       129,
@@ -227,8 +136,8 @@ TEST_F(HashBuildAdaptiveTest, batchStoreNullableOuterKeys) {
       velox::test::VectorMaker::nullEvery(13));
   for (auto type : {core::JoinType::kFull, core::JoinType::kRight}) {
     auto plan = join(probe, {build, build}, type);
-    auto batched = run(plan, false, 0, true);
-    EXPECT_EQ(batched.rows, run(plan, false, 0, false).rows);
+    auto batched = run(plan, true);
+    EXPECT_EQ(batched.rows, run(plan, false).rows);
     EXPECT_EQ(batched.batchStoredRows, 258);
   }
 }
