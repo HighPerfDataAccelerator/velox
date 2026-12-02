@@ -70,7 +70,11 @@ HashBuild::HashBuild(
       dropDuplicates_(joinNode_->canDropDuplicates()),
       vectorHasherMaxNumDistinct_(
           driverCtx->queryConfig().joinBuildVectorHasherMaxNumDistinct()),
+#if defined(__aarch64__)
       batchStoreEnabled_(driverCtx->queryConfig().hashBuildBatchStoreEnabled()),
+#else
+      batchStoreEnabled_(false),
+#endif
       abandonHashBuildDedupMinRows_(
           driverCtx->queryConfig().abandonHashBuildDedupMinRows()),
       abandonHashBuildDedupMinPct_(
