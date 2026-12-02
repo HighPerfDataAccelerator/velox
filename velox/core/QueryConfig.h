@@ -119,6 +119,23 @@ class QueryConfig {
       false,
       "Store dense append-only hash build input one column at a time.")
 
+  // Configuration names used by Gluten when linked against a reduced Velox
+  // build. These features have no implementation in this build.
+  static constexpr const char* kHashJoinBatchValueIdsEnabled =
+      "hash_join_batch_value_ids_enabled";
+  static constexpr const char* kGroupingSetsBatchingEnabled =
+      "grouping_sets_batching_enabled";
+  static constexpr const char* kGroupingSetsValueIdsEnabled =
+      "grouping_sets_value_ids_enabled";
+  static constexpr const char* kGroupingSetsValueIdsReuseEnabled =
+      "grouping_sets_value_ids_reuse_enabled";
+  static constexpr const char* kGroupingSetsValueIdsMaxStringBytes =
+      "grouping_sets_value_ids_max_string_bytes";
+  static constexpr const char* kGroupingSetsValueIdsMaxStringValues =
+      "grouping_sets_value_ids_max_string_values";
+  static constexpr const char* kAdaptivePartialAggregationMemoryLimit =
+      "adaptive_partial_aggregation_memory_limit";
+
   /// Maximum memory that a query can use on a single host.
   VELOX_QUERY_CONFIG_PROPERTY(
       kQueryMaxMemoryPerNode,

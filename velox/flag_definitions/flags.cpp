@@ -35,6 +35,50 @@ DEFINE_bool(
     "Batch RowContainer string extraction into output-owned buffers; set only "
     "during process initialization");
 
+// Compatibility symbols referenced by Gluten. These flags do not enable
+// any execution path in this reduced build.
+DEFINE_bool(
+    velox_row_container_string_equality_enabled,
+    false,
+    "Gluten compatibility only");
+DEFINE_bool(
+    velox_row_container_string_extraction_prefetch_enabled,
+    false,
+    "Gluten compatibility only");
+DEFINE_bool(velox_arm_sve_gather_enabled, false, "Gluten compatibility only");
+DEFINE_bool(
+    velox_arm_sve_bit_unpack_enabled,
+    false,
+    "Gluten compatibility only");
+DEFINE_bool(
+    velox_arm_sve_bit_deposit_enabled,
+    false,
+    "Gluten compatibility only");
+DEFINE_bool(
+    velox_arm_sve_hash_tail_enabled,
+    false,
+    "Gluten compatibility only");
+DEFINE_bool(
+    velox_hash_join_fixed_width_output_enabled,
+    false,
+    "Gluten compatibility only");
+DEFINE_bool(
+    velox_hash_join_head_chain_drain_enabled,
+    false,
+    "Gluten compatibility only");
+DEFINE_bool(
+    velox_hash_join_compact_chains_enabled,
+    false,
+    "Gluten compatibility only");
+DEFINE_bool(
+    velox_hash_join_estimated_width_output_enabled,
+    false,
+    "Gluten compatibility only");
+DEFINE_int64(
+    velox_hash_join_compact_chains_max_bytes,
+    0,
+    "Gluten compatibility only");
+
 // Used in common/base/VeloxException.cpp
 DEFINE_bool(
     velox_exception_user_stacktrace_enabled,
