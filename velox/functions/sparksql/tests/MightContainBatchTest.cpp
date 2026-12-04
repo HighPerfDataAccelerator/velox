@@ -64,11 +64,13 @@ class MightContainBatchTest : public testing::Test,
       args.push_back(
           std::make_shared<core::FieldAccessTypedExpr>(VARBINARY(), "c1"));
     } else if (serialized.has_value()) {
-      args.push_back(std::make_shared<core::ConstantTypedExpr>(
-          VARBINARY(), variant::binary(serialized.value())));
+      args.push_back(
+          std::make_shared<core::ConstantTypedExpr>(
+              VARBINARY(), variant::binary(serialized.value())));
     } else {
-      args.push_back(std::make_shared<core::ConstantTypedExpr>(
-          VARBINARY(), variant::null(TypeKind::VARBINARY)));
+      args.push_back(
+          std::make_shared<core::ConstantTypedExpr>(
+              VARBINARY(), variant::null(TypeKind::VARBINARY)));
     }
     args.push_back(
         std::make_shared<core::FieldAccessTypedExpr>(BIGINT(), "c0"));
@@ -167,6 +169,13 @@ TEST_F(MightContainBatchTest, flatNullableAndSelectedRows) {
     auto data = makeRowVector({values});
     SelectivityVector all(size);
     assertSameAsScalar(serialized, data, all);
+    {
+      SCOPED_TRACE("unaligned contiguous subrange");
+      SelectivityVector subrange(size, false);
+      subrange.setValidRange(13, size - 19, true);
+      subrange.updateBounds();
+      assertSameAsScalar(serialized, data, subrange);
+    }
     SelectivityVector partial(size);
     for (vector_size_t row = 0; row < size; row += 3) {
       partial.setValid(row, false);

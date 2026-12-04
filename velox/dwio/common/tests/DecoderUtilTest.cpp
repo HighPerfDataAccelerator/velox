@@ -322,6 +322,91 @@ TEST_F(DecoderUtilTest, columnVisitorInt128Run) {
   test(DropValues{});
 }
 
+TEST_F(DecoderUtilTest, columnVisitorDenseWideIntegerRuns) {
+  const auto verifyType = [&]<typename T>() {
+    constexpr int32_t kNumRows = 2'053;
+    raw_vector<int32_t> rows(kNumRows);
+    std::iota(rows.begin(), rows.end(), 0);
+    for (const auto& [lowBound, highBound] :
+         std::vector<std::pair<int64_t, int64_t>>{
+             {10'000, 20'000},
+             {-10'000, 20'000},
+             {100, 140},
+             {0, 1'025},
+         }) {
+      SCOPED_TRACE(
+          fmt::format(
+              "sizeof={} range=[{}, {}]", sizeof(T), lowBound, highBound));
+      const common::BigintRange filter(lowBound, highBound, false);
+      std::vector<int32_t> expectedRows;
+      std::vector<T> expectedValues;
+      std::vector<T> source(kNumRows);
+      for (int32_t i = 0; i < kNumRows; ++i) {
+        const T value = static_cast<T>((i * 37) % 1'500);
+        source[i] = value;
+        if (value >= lowBound && value <= highBound) {
+          expectedRows.push_back(i);
+          expectedValues.push_back(value);
+        }
+      }
+
+      // Exercise ColumnVisitor::processRun with in-place aliasing across
+      // chunks.
+      std::vector<T> runValues(kNumRows + 16);
+      std::vector<int32_t> runHits(kNumRows + 16);
+      int32_t numValues{0};
+      ColumnVisitor<T, common::BigintRange, ExtractToReader, true> visitor(
+          filter, nullptr, rows, ExtractToReader(nullptr));
+      for (int32_t offset = 0; offset < kNumRows; offset += 67) {
+        const int32_t chunk = std::min<int32_t>(67, kNumRows - offset);
+        std::memcpy(
+            runValues.data() + numValues,
+            source.data() + offset,
+            chunk * sizeof(T));
+        visitor.template processRun<true, false, false>(
+            runValues.data() + numValues,
+            chunk,
+            nullptr,
+            runHits.data(),
+            runValues.data(),
+            numValues);
+      }
+      runValues.resize(numValues);
+      runHits.resize(numValues);
+      EXPECT_THAT(runHits, testing::ElementsAreArray(expectedRows));
+      EXPECT_THAT(runValues, testing::ElementsAreArray(expectedValues));
+
+      // Exercise fixedWidthScan dense filtered path.
+      std::vector<T> scanValues(kNumRows + 16);
+      std::vector<int32_t> scanHits(kNumRows + 16);
+      int32_t numScanValues{0};
+      SeekableArrayInputStream input(
+          reinterpret_cast<const uint8_t*>(source.data()),
+          source.size() * sizeof(T));
+      const char* bufferStart{nullptr};
+      const char* bufferEnd{nullptr};
+      NoHook noHook;
+      fixedWidthScan<T, false, false>(
+          {rows.data(), kNumRows},
+          nullptr,
+          scanValues.data(),
+          scanHits.data(),
+          numScanValues,
+          input,
+          bufferStart,
+          bufferEnd,
+          filter,
+          noHook);
+      scanValues.resize(numScanValues);
+      scanHits.resize(numScanValues);
+      EXPECT_THAT(scanHits, testing::ElementsAreArray(expectedRows));
+      EXPECT_THAT(scanValues, testing::ElementsAreArray(expectedValues));
+    }
+  };
+  verifyType.template operator()<int32_t>();
+  verifyType.template operator()<int64_t>();
+}
+
 TEST_F(DecoderUtilTest, processFixedWidthRunSmallintRowIndices) {
   // Verify that the second row-index batch advances by the int32 SIMD lane
   // count when processing one full SMALLINT batch.

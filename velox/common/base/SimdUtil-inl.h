@@ -343,19 +343,14 @@ int32_t indicesOfSetBits(
             result += __builtin_popcount(byte);
           } else {
             static_assert(Batch::size == 4);
-            auto lo = byte & ((1 << 4) - 1);
-            auto hi = byte >> 4;
-            int pop = 0;
-            if (lo) {
-              (Batch::load_aligned(indices) + row).store_unaligned(result);
-              pop = __builtin_popcount(lo);
-              result += pop;
+            const Batch rowOffset(row);
+            (Batch::load_aligned(indices) + rowOffset).store_unaligned(result);
+            const int numSelected = __builtin_popcount(byte);
+            if (numSelected > 4) {
+              (Batch::load_aligned(indices + 4) + rowOffset)
+                  .store_unaligned(result + 4);
             }
-            if (hi) {
-              (Batch::load_unaligned(indices + pop) + row)
-                  .store_unaligned(result);
-              result += __builtin_popcount(hi);
-            }
+            result += numSelected;
           }
         }
         row += 8;
@@ -1410,9 +1405,7 @@ struct Permute<T, A, 4> {
       xsimd::batch<int32_t, A> idx,
       const xsimd::neon&) {
     const uint8x16_t bytes = vreinterpretq_u8_u32(vmlaq_n_u32(
-        vdupq_n_u32(0x03020100),
-        vreinterpretq_u32_s32(idx.data),
-        0x04040404));
+        vdupq_n_u32(0x03020100), vreinterpretq_u32_s32(idx.data), 0x04040404));
     using U = xsimd::batch<uint8_t, A>;
     return xsimd::bitwise_cast<xsimd::batch<T, A>>(
         U(vqtbl1q_u8(xsimd::bitwise_cast<U>(data).data, bytes)));

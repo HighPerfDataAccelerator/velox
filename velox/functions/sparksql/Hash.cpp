@@ -242,13 +242,35 @@ void hashSimdTyped(
     const SelectivityVector* rows,
     std::vector<VectorPtr>& args,
     FlatVector<ReturnType>& result,
-    const int32_t hashIdx) {
-  const ArgType* __restrict rawA =
+    const int32_t hashIdx,
+    bool useConstSeed,
+    typename HashClass::SeedType constSeed) {
+  const ArgType* __restrict rawValues =
       args[hashIdx]->asUnchecked<FlatVector<ArgType>>()->rawValues();
   auto* __restrict rawResult = result.template mutableRawValues<ReturnType>();
-  rows->applyToSelected([&](auto row) {
-    rawResult[row] = hashOne<HashClass>(rawA[row], rawResult[row]);
-  });
+  if (rows->isAllSelected()) {
+    const vector_size_t begin = rows->begin();
+    const vector_size_t end = rows->end();
+    if (useConstSeed) {
+      for (vector_size_t row = begin; row < end; ++row) {
+        rawResult[row] = hashOne<HashClass>(rawValues[row], constSeed);
+      }
+    } else {
+      for (vector_size_t row = begin; row < end; ++row) {
+        rawResult[row] = hashOne<HashClass>(rawValues[row], rawResult[row]);
+      }
+    }
+    return;
+  }
+  if (useConstSeed) {
+    rows->applyToSelected([&](auto row) {
+      rawResult[row] = hashOne<HashClass>(rawValues[row], constSeed);
+    });
+  } else {
+    rows->applyToSelected([&](auto row) {
+      rawResult[row] = hashOne<HashClass>(rawValues[row], rawResult[row]);
+    });
+  }
 }
 
 template <typename HashClass, typename ReturnType>
@@ -256,14 +278,17 @@ void hashSimd(
     const SelectivityVector* rows,
     std::vector<VectorPtr>& args,
     FlatVector<ReturnType>& result,
-    const int32_t hashIdx) {
+    const int32_t hashIdx,
+    bool useConstSeed,
+    typename HashClass::SeedType constSeed) {
   switch (args[hashIdx]->typeKind()) {
-#define SCALAR_CASE(kind) \
-  case TypeKind::kind:    \
-    return hashSimdTyped< \
-        HashClass,        \
-        ReturnType,       \
-        TypeTraits<TypeKind::kind>::NativeType>(rows, args, result, hashIdx);
+#define SCALAR_CASE(kind)                        \
+  case TypeKind::kind:                           \
+    return hashSimdTyped<                        \
+        HashClass,                               \
+        ReturnType,                              \
+        TypeTraits<TypeKind::kind>::NativeType>( \
+        rows, args, result, hashIdx, useConstSeed, constSeed);
     SCALAR_CASE(TINYINT)
     SCALAR_CASE(SMALLINT)
     SCALAR_CASE(INTEGER)
@@ -297,7 +322,25 @@ void applyWithType(
   SeedType hashSeed = seed ? *seed : kDefaultSeed;
 
   auto& result = *resultRef->as<FlatVector<ReturnType>>();
-  rows.applyToSelected([&](auto row) { result.set(row, hashSeed); });
+  const bool fuseFirstColumnSeed = [&]() {
+    if (hashIdx >= args.size() || result.mayHaveNulls()) {
+      return false;
+    }
+    const auto& firstArg = args[hashIdx];
+    if (!firstArg->isFlatEncoding() || firstArg->mayHaveNulls()) {
+      return false;
+    }
+    const auto kind = firstArg->typeKind();
+    return kind == TypeKind::TINYINT || kind == TypeKind::SMALLINT ||
+        kind == TypeKind::INTEGER || kind == TypeKind::BIGINT ||
+        kind == TypeKind::REAL || kind == TypeKind::DOUBLE ||
+        kind == TypeKind::TIMESTAMP || kind == TypeKind::VARCHAR ||
+        kind == TypeKind::VARBINARY || kind == TypeKind::HUGEINT ||
+        kind == TypeKind::UNKNOWN;
+  }();
+  if (!fuseFirstColumnSeed) {
+    rows.applyToSelected([&](auto row) { result.set(row, hashSeed); });
+  }
 
   exec::LocalSelectivityVector selectedMinusNulls(context);
 
@@ -320,7 +363,13 @@ void applyWithType(
          kind == TypeKind::VARBINARY || kind == TypeKind::HUGEINT ||
          kind == TypeKind::UNKNOWN) &&
         args[i]->isFlatEncoding()) {
-      hashSimd<HashClass, ReturnType>(selected, args, result, i);
+      hashSimd<HashClass, ReturnType>(
+          selected,
+          args,
+          result,
+          i,
+          fuseFirstColumnSeed && i == hashIdx,
+          hashSeed);
       continue;
     }
 

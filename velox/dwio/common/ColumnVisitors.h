@@ -437,6 +437,21 @@ class ColumnVisitor {
           std::is_same_v<T, int16_t>) {
         constexpr int32_t kWidth = xsimd::batch<T>::size;
         constexpr int32_t kIndexLaneCount = xsimd::batch<int32_t>::size;
+#if defined(__aarch64__) && !XSIMD_WITH_SVE
+        if constexpr (
+            std::is_same_v<T, int32_t> || std::is_same_v<T, int64_t>) {
+          while (i + 4 * kWidth <= numInput) {
+            processFixedFilterDenseWideNeon<T, /*filterOnly=*/false>(
+                input + i,
+                firstRow + i,
+                filter_,
+                values,
+                filterHits,
+                numValues);
+            i += 4 * kWidth;
+          }
+        }
+#endif
         while (i + kWidth <= numInput) {
           auto batch = xsimd::load_unaligned(input + i);
           processFixedFilter<
