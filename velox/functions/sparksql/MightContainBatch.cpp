@@ -31,6 +31,14 @@
 #include "velox/expression/FunctionSignature.h"
 #include "velox/vector/FlatVector.h"
 
+#if VELOX_ARM_SVE_BLOOM_PROBE_AVAILABLE && __has_include(<arm_neon_sve_bridge.h>)
+#include <arm_neon.h>
+#include <arm_neon_sve_bridge.h>
+#define VELOX_ARM_WIDE_NEON_BLOOM_AVAILABLE 1
+#else
+#define VELOX_ARM_WIDE_NEON_BLOOM_AVAILABLE 0
+#endif
+
 DEFINE_bool(
     velox_might_contain_memo,
     false,
@@ -71,13 +79,140 @@ void probeGeneric(
   }
 }
 
+#if VELOX_ARM_WIDE_NEON_BLOOM_AVAILABLE
+namespace {
+
+// Evaluates folly::hash::twang_mix64 on two 64-bit lanes using shift-add
+// decompositions for * 265 (1 + 8 + 256) and * 21 (1 + 4 + 16) to avoid
+// predicated SVE 64-bit multiplies.
+FOLLY_ALWAYS_INLINE uint64x2_t neonTwangMix64(uint64x2_t key) {
+  const uint64x2_t invertedKey =
+      vreinterpretq_u64_u32(vmvnq_u32(vreinterpretq_u32_u64(key)));
+  key = vaddq_u64(invertedKey, vshlq_n_u64(key, 21));
+  key = veorq_u64(key, vshrq_n_u64(key, 24));
+  key = vaddq_u64(vaddq_u64(key, vshlq_n_u64(key, 3)), vshlq_n_u64(key, 8));
+  key = veorq_u64(key, vshrq_n_u64(key, 14));
+  key = vaddq_u64(vaddq_u64(key, vshlq_n_u64(key, 2)), vshlq_n_u64(key, 4));
+  key = veorq_u64(key, vshrq_n_u64(key, 28));
+  key = vaddq_u64(key, vshlq_n_u64(key, 31));
+  return key;
+}
+
+FOLLY_ALWAYS_INLINE uint64_t pack64BloomHitsNeon(const uint8_t* hits) {
+  static constexpr uint8_t kBitWeights[16] = {
+      1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+  const uint8x16_t weights = vld1q_u8(kBitWeights);
+  const uint8x16_t allOnes = vdupq_n_u8(0xff);
+  const std::array<uint8x16_t, 4> weighted{
+      vandq_u8(vtstq_u8(vld1q_u8(hits + 0), allOnes), weights),
+      vandq_u8(vtstq_u8(vld1q_u8(hits + 16), allOnes), weights),
+      vandq_u8(vtstq_u8(vld1q_u8(hits + 32), allOnes), weights),
+      vandq_u8(vtstq_u8(vld1q_u8(hits + 48), allOnes), weights),
+  };
+  const uint8x16_t foldedQuads = vpaddq_u8(
+      vpaddq_u8(weighted[0], weighted[1]), vpaddq_u8(weighted[2], weighted[3]));
+  const uint8x8_t packedBytes =
+      vpadd_u8(vget_low_u8(foldedQuads), vget_high_u8(foldedQuads));
+  return vget_lane_u64(vreinterpret_u64_u8(packedBytes), 0);
+}
+
+} // namespace
+#endif
+
 void probeSve(
     const uint64_t* bloom,
     uint32_t bloomSize,
     const int64_t* values,
     int32_t size,
     uint8_t* out) {
-#if VELOX_ARM_SVE_BLOOM_PROBE_AVAILABLE
+#if VELOX_ARM_WIDE_NEON_BLOOM_AVAILABLE
+  constexpr int32_t kBlock = 32;
+  const uint64_t sizeMask = bloomSize - 1;
+  const uint64x2_t bloomIndexMask = vdupq_n_u64(sizeMask);
+  const uint64x2_t bitOffsetMask = vdupq_n_u64(63);
+  const uint64x2_t lowBitMask = vdupq_n_u64(1);
+  const svbool_t twoLanePredicate = svptrue_pat_b64(SV_VL2);
+  alignas(64) std::array<uint64_t, 2 * kBlock> hashes;
+
+  const auto hashBlock = [&](int64_t start, uint64_t* target) {
+    const int64_t end = std::min<int64_t>(size, start + kBlock);
+    int64_t i = start;
+    for (; i + 8 <= end; i += 8) {
+      std::array<uint64x2_t, 4> keys;
+      for (int32_t group = 0; group < 4; ++group) {
+        keys[group] = neonTwangMix64(vld1q_u64(
+            reinterpret_cast<const uint64_t*>(values + i + group * 2)));
+        vst1q_u64(target + (i - start) + group * 2, keys[group]);
+      }
+      for (int32_t group = 0; group < 4; ++group) {
+        const uint64x2_t wordIndices =
+            vandq_u64(vshrq_n_u64(keys[group], 24), bloomIndexMask);
+        __builtin_prefetch(bloom + vgetq_lane_u64(wordIndices, 0));
+        __builtin_prefetch(bloom + vgetq_lane_u64(wordIndices, 1));
+      }
+    }
+    for (; i < end; ++i) {
+      const uint64_t hash = folly::hasher<int64_t>()(values[i]);
+      target[i - start] = hash;
+      __builtin_prefetch(bloom + ((hash >> 24) & sizeMask));
+    }
+  };
+
+  const auto evaluatePair = [&](uint64x2_t key) -> uint64x2_t {
+    const uint64x2_t wordIndices =
+        vandq_u64(vshrq_n_u64(key, 24), bloomIndexMask);
+    const uint64x2_t words = svget_neonq_u64(svld1_gather_u64index_u64(
+        twoLanePredicate, bloom, svset_neonq_u64(svdup_n_u64(0), wordIndices)));
+    const int64x2_t shiftZero =
+        vnegq_s64(vreinterpretq_s64_u64(vandq_u64(key, bitOffsetMask)));
+    const int64x2_t shiftSix = vnegq_s64(
+        vreinterpretq_s64_u64(vandq_u64(vshrq_n_u64(key, 6), bitOffsetMask)));
+    const int64x2_t shiftTwelve = vnegq_s64(
+        vreinterpretq_s64_u64(vandq_u64(vshrq_n_u64(key, 12), bitOffsetMask)));
+    const int64x2_t shiftEighteen = vnegq_s64(
+        vreinterpretq_s64_u64(vandq_u64(vshrq_n_u64(key, 18), bitOffsetMask)));
+    const uint64x2_t alignedHits = vandq_u64(
+        vandq_u64(vshlq_u64(words, shiftZero), vshlq_u64(words, shiftSix)),
+        vandq_u64(
+            vshlq_u64(words, shiftTwelve), vshlq_u64(words, shiftEighteen)));
+    return vandq_u64(alignedHits, lowBitMask);
+  };
+
+  if (size > 0) {
+    hashBlock(0, hashes.data());
+  }
+  for (int64_t start = 0, slot = 0; start < size; start += kBlock, slot ^= 1) {
+    if (start + kBlock < size) {
+      hashBlock(start + kBlock, hashes.data() + (slot ^ 1) * kBlock);
+    }
+    const uint64_t* current = hashes.data() + slot * kBlock;
+    const int64_t length = std::min<int64_t>(size - start, kBlock);
+    auto* output = out + start;
+    int64_t i = 0;
+    for (; i + 8 <= length; i += 8) {
+      const std::array<uint64x2_t, 4> pairHits{
+          evaluatePair(vld1q_u64(current + i + 0)),
+          evaluatePair(vld1q_u64(current + i + 2)),
+          evaluatePair(vld1q_u64(current + i + 4)),
+          evaluatePair(vld1q_u64(current + i + 6)),
+      };
+      const uint32x4_t lowQuad = vuzp1q_u32(
+          vreinterpretq_u32_u64(pairHits[0]),
+          vreinterpretq_u32_u64(pairHits[1]));
+      const uint32x4_t highQuad = vuzp1q_u32(
+          vreinterpretq_u32_u64(pairHits[2]),
+          vreinterpretq_u32_u64(pairHits[3]));
+      const uint16x8_t narrowed = vuzp1q_u16(
+          vreinterpretq_u16_u32(lowQuad), vreinterpretq_u16_u32(highQuad));
+      vst1_u8(output + i, vmovn_u16(narrowed));
+    }
+    for (; i < length; ++i) {
+      const uint64_t hash = current[i];
+      const uint64_t bits = mask(hash);
+      output[i] = (bloom[(hash >> 24) & sizeMask] & bits) == bits;
+    }
+  }
+#elif VELOX_ARM_SVE_BLOOM_PROBE_AVAILABLE
   // Software pipeline over blocks: vector-hash block k + 1 and prefetch its
   // words before gathering and testing block k, so that two blocks of
   // independent misses overlap. 128-bit vectors alone keep too few loads in
@@ -110,22 +245,20 @@ void probeSve(
   const auto gather = [&](svbool_t active, svuint64_t key) {
     return svld1_gather_u64index_u64(active, bloom, indices(active, key));
   };
-  const auto storeHits = [](svbool_t active,
-                            svuint64_t key,
-                            svuint64_t words,
-                            uint8_t* output) {
-    // Align each selected bit with bit zero and test them together.
-    const auto bit = [&](uint64_t shift) {
-      const auto position =
-          svand_n_u64_x(active, svlsr_n_u64_x(active, key, shift), 63);
-      return svlsr_u64_x(active, words, position);
-    };
-    const auto hits = svand_u64_x(
-        active,
-        svand_u64_x(active, bit(0), bit(6)),
-        svand_u64_x(active, bit(12), bit(18)));
-    svst1b_u64(active, output, svand_n_u64_x(active, hits, 1));
-  };
+  const auto storeHits =
+      [](svbool_t active, svuint64_t key, svuint64_t words, uint8_t* output) {
+        // Align each selected bit with bit zero and test them together.
+        const auto bit = [&](uint64_t shift) {
+          const auto position =
+              svand_n_u64_x(active, svlsr_n_u64_x(active, key, shift), 63);
+          return svlsr_u64_x(active, words, position);
+        };
+        const auto hits = svand_u64_x(
+            active,
+            svand_u64_x(active, bit(0), bit(6)),
+            svand_u64_x(active, bit(12), bit(18)));
+        svst1b_u64(active, output, svand_n_u64_x(active, hits, 1));
+      };
 
   if (size > 0) {
     hashBlock(0, hashes.data());
@@ -205,7 +338,18 @@ class MightContainBatchFunction : public exec::VectorFunction {
            start += kBatch) {
         const int32_t size = std::min<int32_t>(kBatch, rows.end() - start);
         probe(raw + start, size, hits.data());
-        for (int32_t i = 0; i < size; ++i) {
+        int32_t i{0};
+#if VELOX_ARM_WIDE_NEON_BLOOM_AVAILABLE
+        while (i < size && ((start + i) & 63) != 0) {
+          bits::setBit(rawResult, start + i, hits[i] != 0);
+          ++i;
+        }
+        for (; i + 64 <= size; i += 64) {
+          rawResult[(start + i) >> 6] =
+              bloom_probe::pack64BloomHitsNeon(hits.data() + i);
+        }
+#endif
+        for (; i < size; ++i) {
           bits::setBit(rawResult, start + i, hits[i] != 0);
         }
       }
@@ -317,8 +461,9 @@ class MightContainBatchFunction : public exec::VectorFunction {
 // copies of tasks on the two hardware threads of a core compete for its L2.
 std::shared_ptr<const std::string> sharedFilter(StringView serialized) {
   static std::mutex mutex;
-  static folly::F14FastMap<size_t, std::vector<std::weak_ptr<const std::string>>>
-      filters;
+  static folly::
+      F14FastMap<size_t, std::vector<std::weak_ptr<const std::string>>>
+          filters;
   const std::string_view bytes(serialized.data(), serialized.size());
   const auto hash = std::hash<std::string_view>{}(bytes);
   std::lock_guard<std::mutex> lock(mutex);

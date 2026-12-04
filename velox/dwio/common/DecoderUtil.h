@@ -27,6 +27,10 @@
 #include "velox/common/process/ProcessBase.h"
 #include "velox/dwio/common/StreamUtil.h"
 
+#if defined(__aarch64__) && !XSIMD_WITH_SVE
+#include <arm_neon.h>
+#endif
+
 namespace facebook::velox {
 // Same as in LazyVector.h.
 using RowSet = folly::Range<const int32_t*>;
@@ -192,6 +196,186 @@ auto bitMaskIndices(uint8_t bits, const A& arch = {}) {
 
 } // namespace detail
 
+#if defined(__aarch64__) && !XSIMD_WITH_SVE
+/// Evaluates 'filter' across four consecutive 128-bit NEON batches of dense
+/// rows starting at 'firstRow', appending matching row numbers to 'filterHits'
+/// and (when 'filterOnly' is false) matching values to 'rawValues'. Safe when
+/// 'input' aliases 'rawValues + numValues'.
+template <typename T, bool filterOnly, typename TFilter>
+FOLLY_ALWAYS_INLINE void processFixedFilterDenseWideNeon(
+    const T* input,
+    int32_t firstRow,
+    TFilter& filter,
+    T* rawValues,
+    int32_t* filterHits,
+    int32_t& numValues) {
+  static_assert(std::is_same_v<T, int32_t> || std::is_same_v<T, int64_t>);
+  using Batch = xsimd::batch<T>;
+  constexpr int32_t kWidth = Batch::size;
+  const std::array<Batch, 4> batches{
+      Batch::load_unaligned(input + 0 * kWidth),
+      Batch::load_unaligned(input + 1 * kWidth),
+      Batch::load_unaligned(input + 2 * kWidth),
+      Batch::load_unaligned(input + 3 * kWidth),
+  };
+  const std::array<xsimd::batch_bool<T>, 4> masks{
+      filter.testValues(batches[0]),
+      filter.testValues(batches[1]),
+      filter.testValues(batches[2]),
+      filter.testValues(batches[3]),
+  };
+
+  if constexpr (std::is_same_v<T, int64_t>) {
+    static constexpr uint8_t kBitWeights[8] = {1, 2, 4, 8, 16, 32, 64, 128};
+    static constexpr int32_t kLaneOffsets[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+    const uint32x4_t lowPair = vuzp1q_u32(
+        vreinterpretq_u32_u64(masks[0].data),
+        vreinterpretq_u32_u64(masks[1].data));
+    const uint32x4_t highPair = vuzp1q_u32(
+        vreinterpretq_u32_u64(masks[2].data),
+        vreinterpretq_u32_u64(masks[3].data));
+    const uint16x8_t narrowed = vuzp1q_u16(
+        vreinterpretq_u16_u32(lowPair), vreinterpretq_u16_u32(highPair));
+    const uint8_t packedMask =
+        vaddv_u8(vand_u8(vmovn_u16(narrowed), vld1_u8(kBitWeights)));
+    if (!packedMask) {
+      return;
+    }
+    const int32x4_t baseRow = vdupq_n_s32(firstRow);
+    if (packedMask == 0xff) {
+      vst1q_s32(
+          filterHits + numValues, vaddq_s32(baseRow, vld1q_s32(kLaneOffsets)));
+      vst1q_s32(
+          filterHits + numValues + 4,
+          vaddq_s32(baseRow, vld1q_s32(kLaneOffsets + 4)));
+      if constexpr (!filterOnly) {
+        batches[0].store_unaligned(rawValues + numValues + 0);
+        batches[1].store_unaligned(rawValues + numValues + 2);
+        batches[2].store_unaligned(rawValues + numValues + 4);
+        batches[3].store_unaligned(rawValues + numValues + 6);
+      }
+      numValues += 8;
+      return;
+    }
+    const int32_t* selectedLanes = simd::byteSetBits(packedMask);
+    const int32_t numSelected = __builtin_popcount(packedMask);
+    const int32x4_t lowIndices = vld1q_s32(selectedLanes);
+    vst1q_s32(filterHits + numValues, vaddq_s32(lowIndices, baseRow));
+    if (numSelected > 4) {
+      const int32x4_t highIndices = vld1q_s32(selectedLanes + 4);
+      vst1q_s32(filterHits + numValues + 4, vaddq_s32(highIndices, baseRow));
+    }
+    if constexpr (!filterOnly) {
+      // Each selected int32 lane index in [0, 7] sits in byte 4 * k of
+      // lowIndices/highIndices; scale by 8 and replicate across 8 bytes to
+      // permute directly across all 64 input bytes via 4-register TBL.
+      static constexpr uint8_t kReplicateEvenPair[16] = {
+          0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 4, 4, 4, 4, 4, 4};
+      static constexpr uint8_t kReplicateOddPair[16] = {
+          8, 8, 8, 8, 8, 8, 8, 8, 12, 12, 12, 12, 12, 12, 12, 12};
+      static constexpr uint8_t kWithinLaneBytes[16] = {
+          0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7};
+      const uint8x16x4_t table = {{
+          vreinterpretq_u8_s64(batches[0].data),
+          vreinterpretq_u8_s64(batches[1].data),
+          vreinterpretq_u8_s64(batches[2].data),
+          vreinterpretq_u8_s64(batches[3].data),
+      }};
+      const uint8x16_t byteOffsets = vld1q_u8(kWithinLaneBytes);
+      const uint8x16_t lowByteBases =
+          vshlq_n_u8(vreinterpretq_u8_s32(lowIndices), 3);
+      const uint8x16_t firstPermute = vaddq_u8(
+          vqtbl1q_u8(lowByteBases, vld1q_u8(kReplicateEvenPair)), byteOffsets);
+      vst1q_s64(
+          rawValues + numValues,
+          vreinterpretq_s64_u8(vqtbl4q_u8(table, firstPermute)));
+      if (numSelected > 2) {
+        const uint8x16_t secondPermute = vaddq_u8(
+            vqtbl1q_u8(lowByteBases, vld1q_u8(kReplicateOddPair)), byteOffsets);
+        vst1q_s64(
+            rawValues + numValues + 2,
+            vreinterpretq_s64_u8(vqtbl4q_u8(table, secondPermute)));
+        if (numSelected > 4) {
+          const int32x4_t highIndices = vld1q_s32(selectedLanes + 4);
+          const uint8x16_t highByteBases =
+              vshlq_n_u8(vreinterpretq_u8_s32(highIndices), 3);
+          const uint8x16_t thirdPermute = vaddq_u8(
+              vqtbl1q_u8(highByteBases, vld1q_u8(kReplicateEvenPair)),
+              byteOffsets);
+          vst1q_s64(
+              rawValues + numValues + 4,
+              vreinterpretq_s64_u8(vqtbl4q_u8(table, thirdPermute)));
+          if (numSelected > 6) {
+            const uint8x16_t fourthPermute = vaddq_u8(
+                vqtbl1q_u8(highByteBases, vld1q_u8(kReplicateOddPair)),
+                byteOffsets);
+            vst1q_s64(
+                rawValues + numValues + 6,
+                vreinterpretq_s64_u8(vqtbl4q_u8(table, fourthPermute)));
+          }
+        }
+      }
+    }
+    numValues += numSelected;
+  } else {
+    static constexpr uint8_t kBitWeights[16] = {
+        1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+    static constexpr int32_t kLaneOffsets[16] = {
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+    const uint16x8_t lowPair = vuzp1q_u16(
+        vreinterpretq_u16_u32(masks[0].data),
+        vreinterpretq_u16_u32(masks[1].data));
+    const uint16x8_t highPair = vuzp1q_u16(
+        vreinterpretq_u16_u32(masks[2].data),
+        vreinterpretq_u16_u32(masks[3].data));
+    const uint8x16_t weightedBytes = vandq_u8(
+        vuzp1q_u8(
+            vreinterpretq_u8_u16(lowPair), vreinterpretq_u8_u16(highPair)),
+        vld1q_u8(kBitWeights));
+    const uint8x8_t foldedBytes =
+        vpadd_u8(vget_low_u8(weightedBytes), vget_high_u8(weightedBytes));
+    const uint64_t combinedHalves = vget_lane_u64(
+        vreinterpret_u64_u32(vpaddl_u16(vpaddl_u8(foldedBytes))), 0);
+    const uint32_t packedMask = static_cast<uint32_t>(
+        (combinedHalves | (combinedHalves >> 24)) & 0xffffu);
+    if (!packedMask) {
+      return;
+    }
+    const int32x4_t baseRow = vdupq_n_s32(firstRow);
+    if (packedMask == 0xffffu) {
+      for (int32_t group = 0; group < 4; ++group) {
+        vst1q_s32(
+            filterHits + numValues + group * 4,
+            vaddq_s32(baseRow, vld1q_s32(kLaneOffsets + group * 4)));
+      }
+      if constexpr (!filterOnly) {
+        for (int32_t group = 0; group < 4; ++group) {
+          batches[group].store_unaligned(rawValues + numValues + group * 4);
+        }
+      }
+      numValues += 16;
+      return;
+    }
+    for (int32_t group = 0; group < 4; ++group) {
+      const uint32_t nibbleMask = (packedMask >> (group * 4)) & 0xfu;
+      if (!nibbleMask) {
+        continue;
+      }
+      vst1q_s32(
+          filterHits + numValues,
+          vaddq_s32(
+              vld1q_s32(simd::byteSetBits(nibbleMask)),
+              vdupq_n_s32(firstRow + group * 4)));
+      if constexpr (!filterOnly) {
+        simd::filter(batches[group], static_cast<int>(nibbleMask))
+            .store_unaligned(rawValues + numValues);
+      }
+      numValues += __builtin_popcount(nibbleMask);
+    }
+  }
+}
+#endif
+
 // Filters and writes a SIMD register worth of values into scan
 // output. T is the element type of 'values'. 'width' is the number
 // of valid leading elements in 'values'.  Appends the row numbers
@@ -348,8 +532,8 @@ void fixedWidthScan(
                   sizeof(T) * numRowsInBuffer);
             } else {
               for (int32_t i = 0; i < numRowsInBuffer; ++i) {
-                rawValues[numValues + i] = folly::loadUnaligned<T>(
-                    fixedWidthValueBytes<T>(
+                rawValues[numValues + i] =
+                    folly::loadUnaligned<T>(fixedWidthValueBytes<T>(
                         buffer, rows[rowIndex + i], rowOffset));
               }
             }
@@ -367,6 +551,33 @@ void fixedWidthScan(
             return;
           }
         }
+#if defined(__aarch64__) && !XSIMD_WITH_SVE
+        if constexpr (
+            hasFilter && !hasHook && !scatter &&
+            (std::is_same_v<T, int32_t> || std::is_same_v<T, int64_t>)) {
+          if (numRowsInBuffer >= 4 * kWidth &&
+              isDense(&rows[rowIndex], numRowsInBuffer)) {
+            const int32_t firstRow = rows[rowIndex];
+            const T* sourceValues = buffer + firstRow - rowOffset;
+            int32_t numProcessed{0};
+            while (numProcessed + 4 * kWidth <= numRowsInBuffer) {
+              processFixedFilterDenseWideNeon<T, filterOnly>(
+                  sourceValues + numProcessed,
+                  firstRow + numProcessed,
+                  filter,
+                  rawValues,
+                  filterHits,
+                  numValues);
+              numProcessed += 4 * kWidth;
+            }
+            rowIndex += numProcessed;
+            numRowsInBuffer -= numProcessed;
+            if (numRowsInBuffer == 0) {
+              return;
+            }
+          }
+        }
+#endif
         rowLoop<kStep>(
             rows,
             rowIndex,
